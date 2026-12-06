@@ -1,0 +1,23 @@
+{
+  "repository": "stablyai/orca",
+  "commit": "a1c81c6a5077af58db2456a017692cb4d9d6601d",
+  "directory": "resources/plugins/declarative",
+  "files": {
+    "orca-runtime.mjs": {
+      "bytes": 48937,
+      "sha256": "9b9f42dc60370c9aa09c6f2b8b93de5d9f40c853f8d4aa0d1747aa8e6a67ccac"
+    },
+    "orca-test-hooks.mjs": {
+      "bytes": 329074,
+      "sha256": "ed89862a88fc0eb91fa4a0e953643fbdc04a74d0eb46cfb8c3601a2e2f89d38a"
+    },
+    "orca-test-register.mjs": {
+      "bytes": 232,
+      "sha256": "67353a34b96f9fd840c90d40763951c3df6eac7a5418a00f42ecf74ebcab2246"
+    },
+    "orca-testing.mjs": {
+      "bytes": 535742,
+      "sha256": "c3cb8609912f6ea1fe2ce467d7ef2959c3f50fd24b023d6ffae2befe93285b96"
+    }
+  }
+}

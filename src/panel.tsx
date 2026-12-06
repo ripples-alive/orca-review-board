@@ -81,8 +81,8 @@ function reconcileTransientUi(snap: BoardSnapshot): void {
   const repId = read(replyingId)
   if (repId) {
     const card = snap.cards.find((c) => c.id === repId)
-    // Only discard an unsent reply draft if the card is gone or explicitly completed (preserve draft during transient flickers).
-    if (!card || card.bucket === 'done') {
+    // Do not leave a reply composer open for a completed or unavailable destination.
+    if (!card || card.bucket === 'done' || card.unavailable) {
       set(replyingId, null)
       set(replyDraft, '')
     }
@@ -90,7 +90,7 @@ function reconcileTransientUi(snap: BoardSnapshot): void {
   const expId = read(expandedId)
   if (expId) {
     const card = snap.cards.find((c) => c.id === expId)
-    if (!card || card.bucket !== 'review' || (card.updatedAt > 0 && card.updatedAt !== read(expandedUpdatedAt))) {
+    if (!card || card.unavailable || card.bucket !== 'review' || (card.updatedAt > 0 && card.updatedAt !== read(expandedUpdatedAt))) {
       set(expandedId, null)
       set(expandedUpdatedAt, 0)
       set(expandedText, '')
@@ -242,6 +242,7 @@ function ReviewCardView({
   const detailLoading = read(loadingDetail)
   const draft = read(replyDraft)
   const displayTime = card.reviewSinceAt ?? card.updatedAt
+  const unavailable = card.unavailable === true
 
   return (
     <Box
@@ -257,7 +258,7 @@ function ReviewCardView({
           {card.title}
         </Text>
         <Badge tone={card.needsDecision ? 'danger' : 'warning'}>
-          {card.needsDecision ? '需你拍板' : '待审查'}
+          {unavailable ? '会话暂不可用' : card.needsDecision ? '需你拍板' : card.needsSummary ? '待确认收尾' : '待审查'}
         </Badge>
       </Row>
 
@@ -272,7 +273,17 @@ function ReviewCardView({
         ) : null}
       </Row>
 
-      {showLastReply && (isExpanded || card.replyPreview) ? (
+      {unavailable ? (
+        <Text size="xs" muted>
+          该会话暂时不在 Orca 列表中，待审记录已保留。恢复会话后可继续查看，也可手动归档这条记录。
+        </Text>
+      ) : card.needsSummary ? (
+        <Text size="xs" muted>
+          子任务已结束，但尚未检测到主控的新总结。请查看原会话确认收尾；下方可能仍是此前的进度回复。
+        </Text>
+      ) : null}
+
+      {!unavailable && showLastReply && (isExpanded || card.replyPreview) ? (
         isExpanded ? (
           <Box direction="column" gap="xs" padding="xs" background="muted" radius="sm" maxHeight={260} scroll="y">
             {detailLoading ? <Spinner label="读取完整回复" /> : <Markdown content={detail} />}
@@ -285,7 +296,7 @@ function ReviewCardView({
       ) : null}
 
       <Row gap="xs" wrap align="center">
-        {!card.needsDecision ? (
+        {!card.needsDecision || unavailable ? (
           <Button
             size="xs"
             tone="success"
@@ -294,20 +305,22 @@ function ReviewCardView({
             disabled={isBusy}
             onPress={() => handleComplete(card.id)}
           >
-            确认完成
+            {unavailable ? '归档记录' : '确认完成'}
           </Button>
         ) : null}
-        <Button
-          size="xs"
-          tone={card.needsDecision ? 'danger' : undefined}
-          variant={card.needsDecision ? 'solid' : 'outline'}
-          icon="open-external"
-          disabled={isBusy}
-          onPress={() => handleOpen(card.id)}
-        >
-          {card.needsDecision ? '去处理' : '去查看'}
-        </Button>
-        {card.kind === 'chat' ? (
+        {!unavailable ? (
+          <Button
+            size="xs"
+            tone={card.needsDecision ? 'danger' : undefined}
+            variant={card.needsDecision ? 'solid' : 'outline'}
+            icon="open-external"
+            disabled={isBusy}
+            onPress={() => handleOpen(card.id)}
+          >
+            {card.needsDecision ? '去处理' : '去查看'}
+          </Button>
+        ) : null}
+        {!unavailable && card.kind === 'chat' ? (
           <Button
             size="xs"
             variant="ghost"
@@ -326,7 +339,7 @@ function ReviewCardView({
             {isReplying ? '收起' : '回复'}
           </Button>
         ) : null}
-        {showLastReply ? (
+        {!unavailable && showLastReply ? (
           <Button size="xs" variant="ghost" disabled={isBusy} onPress={() => handleToggleDetail(card)}>
             {isExpanded ? '收起摘要' : '看全文'}
           </Button>
@@ -495,6 +508,12 @@ export default function Panel() {
       {data.error ? (
         <Callout tone="danger" title="同步受阻" icon="error">
           <Text size="xs">{data.error}</Text>
+        </Callout>
+      ) : null}
+
+      {data.warnings && data.warnings.length > 0 ? (
+        <Callout tone="warning" title="部分编排信息不可用" icon="warning">
+          <Text size="xs">{data.warnings.join('；')}</Text>
         </Callout>
       ) : null}
 

@@ -15,7 +15,9 @@ import {
   buildCards,
   compactReply,
   emptyStore,
+  hashText,
   markCardDone,
+  markRetainedCardDone,
   markCardWorking,
   parseHiddenWorkspaces,
   reconcileSessions,
@@ -177,7 +179,7 @@ describe('review state machine', () => {
     assert.equal(formatSessionRef('orca_session_id:abc-123'), 'orca_session_id:abc-123')
   })
 
-  test('findChatElementInTree prefers top tab bar sortable and falls back to sidebar outline row without matching panel cards', () => {
+  test('findChatElementInTree accepts exact tabs and refuses sidebar or panel-text guesses', () => {
     const sampleTree = [
       '69 outline row 完成 · 未读 自动化部署流水线 - 子模块 B 已交卷 model-pro 5m, Text: 自动化部署流水线 - 子模块 B...',
       '257 sortable 未读的代理完成 自动化部署流水线 关闭选项卡 自动化部署流水线',
@@ -189,7 +191,7 @@ describe('review state machine', () => {
       '69 outline row 完成 自动化部署流水线 - 已交卷',
       '550 text 自动化部署流水线'
     ].join('\n')
-    assert.deepEqual(findChatElementInTree(sidebarOnlyTree, '自动化部署流水线'), { index: 69, via: 'sidebar' })
+    assert.equal(findChatElementInTree(sidebarOnlyTree, '自动化部署流水线'), null)
 
     const panelCardOnly = '550 text 自动化部署流水线'
     assert.equal(findChatElementInTree(panelCardOnly, '自动化部署流水线'), null)
@@ -362,6 +364,7 @@ describe('review state machine', () => {
       [
         {
           id: 'm1',
+          body: '统筹架构',
           type: 'question',
           from_handle: `orca_session_id:${botId}`,
           to_handle: `orca_session_id:${leadId}`,
@@ -444,6 +447,7 @@ describe('review state machine', () => {
       [
         {
           id: 'm1',
+          body: '统筹架构',
           type: 'question',
           from_handle: `orca_session_id:${botId}`,
           to_handle: `orca_session_id:${leadId}`,
@@ -451,13 +455,23 @@ describe('review state machine', () => {
         },
         {
           id: 'm2',
+          body: 'Re: 统筹',
           type: 'status',
           from_handle: `orca_session_id:${leadId}`,
           to_handle: `orca_session_id:${botId}`,
           created_at: new Date(1_080_000).toISOString()
         },
         {
+          id: 'm-site-handoff',
+          type: 'handoff',
+          body: '文档站',
+          from_handle: `orca_session_id:${leadId}`,
+          to_handle: `orca_session_id:${siteId}`,
+          created_at: new Date(1_200_000).toISOString()
+        },
+        {
           id: 'm3',
+          body: 'Re: 文档站',
           type: 'status',
           from_handle: `orca_session_id:${siteId}`,
           to_handle: `orca_session_id:${leadId}`,
@@ -684,6 +698,7 @@ describe('review state machine', () => {
         // 1. Bot delegates to worker
         {
           id: 'm1',
+          body: '派活',
           type: 'question',
           from_handle: `orca_session_id:${botId}`,
           to_handle: `orca_session_id:${workerId}`,
@@ -692,6 +707,7 @@ describe('review state machine', () => {
         // 2. Subordinate asks Bot a mid-task clarification question
         {
           id: 'm2',
+          body: '需要确认任务边界',
           type: 'question',
           from_handle: `orca_session_id:${workerId}`,
           to_handle: `orca_session_id:${botId}`,
@@ -700,6 +716,7 @@ describe('review state machine', () => {
         // 3. Bot answers subordinate's clarification
         {
           id: 'm3',
+          body: '按原定任务边界执行',
           type: 'answer',
           thread_id: 'm2',
           from_handle: `orca_session_id:${botId}`,
@@ -711,6 +728,7 @@ describe('review state machine', () => {
           id: 'm4',
           type: 'status',
           thread_id: 'm1',
+          body: 'Re: 派活',
           from_handle: `orca_session_id:${workerId}`,
           to_handle: `orca_session_id:${botId}`,
           created_at: new Date(5_049_000).toISOString()
@@ -786,6 +804,7 @@ describe('review state machine', () => {
       [
         {
           id: 'm-run',
+          body: '落地三项方案',
           type: 'question',
           from_handle: `orca_session_id:${botId}`,
           to_handle: 'run:run_fe',
@@ -795,6 +814,7 @@ describe('review state machine', () => {
           id: 'm-rep',
           type: 'status',
           thread_id: 'm-run',
+          body: '落地三项方案',
           from_handle: `orca_session_id:${feId}`,
           to_handle: `orca_session_id:${botId}`,
           created_at: new Date(6_054_000).toISOString()
@@ -843,6 +863,7 @@ describe('review state machine', () => {
       [
         {
           id: 'm-pure-q',
+          body: '纯Bot巡检',
           type: 'question',
           from_handle: `orca_session_id:${botId}`,
           to_handle: `orca_session_id:${feId}`,
@@ -852,6 +873,7 @@ describe('review state machine', () => {
           id: 'm-pure-s',
           type: 'status',
           thread_id: 'm-pure-q',
+          body: '纯Bot巡检',
           from_handle: `orca_session_id:${feId}`,
           to_handle: `orca_session_id:${botId}`,
           created_at: new Date(6_209_000).toISOString()
@@ -895,6 +917,24 @@ describe('review state machine', () => {
         }
       ],
       [
+        {
+          id: 'm-root-delegation',
+          type: 'question',
+          body: '架构统筹',
+          from_handle: `orca_session_id:${botId}`,
+          to_handle: `orca_session_id:${leadId}`,
+          read: 1,
+          created_at: new Date(6_990_000).toISOString()
+        },
+        {
+          id: 'm-child-delegation',
+          type: 'handoff',
+          body: '改版',
+          from_handle: `orca_session_id:${leadId}`,
+          to_handle: `orca_session_id:${siteId}`,
+          read: 1,
+          created_at: new Date(7_010_000).toISOString()
+        },
         // Plus an unread outgoing question from Bot sent 5s ago (target not yet awake)
         {
           id: 'm-unread',
@@ -914,7 +954,7 @@ describe('review state machine', () => {
     assert.equal(lead.activeChildCount, 1)
   })
 
-  test('hasLiveParent respects manual reopen, brand-new empty chats stay out of review, and long ellipsized tab titles still match', () => {
+  test('hasLiveParent respects manual reopen, empty chats stay hidden, and truncated titles are not guessed', () => {
     const sub = session({ id: 'sub-1', rawState: 'done', hasLiveParent: true, updatedAt: 1000 })
     const emptyNew = session({ id: 'empty-1', rawState: 'done', lastAssistantMessage: '', updatedAt: 1000 })
     const r0 = reconcileSessions({ version: 1, bootstrapped: true, records: {} }, [sub, emptyNew], {
@@ -936,15 +976,15 @@ describe('review state machine', () => {
     const { cards } = buildCards(r2.store, [sub, olderReview], [])
     assert.equal(cards[0].id, 'sub-1')
 
-    // Ellipsized long title in crowded tab bar still matches!
+    // A truncated title cannot uniquely identify its target session.
     const longTitle = '04-构建三维场景渲染管线并多轮自动化视觉自查'
     const ellipsizedTree = `
       312 sortable 完成 04-构建三维场景渲染管线… 关闭选项卡 04-构建三维场景渲染管线…
     `
-    assert.deepEqual(findChatElementInTree(ellipsizedTree, longTitle), { index: 312, via: 'tab' })
+    assert.equal(findChatElementInTree(ellipsizedTree, longTitle), null)
   })
 
-  test('workers answering run:run_* coordinator mail or launched with task preamble stay out of review even after restart/inbox eviction, and stale sleeping chats or 1ms jitter never resurrect', () => {
+  test('unverified worker-looking text and newly discovered historical chats remain reviewable while accepted timestamp jitter stays done', () => {
     const runWorkerId = '70000001-1111-4111-8111-000000000001'
     const preambleWorkerId = '70000001-1111-4111-8111-000000000002'
     const staleSleepingId = 'old-sleep-1'
@@ -1030,24 +1070,25 @@ describe('review state machine', () => {
 
     const rw = enriched.find((s) => s.id === runWorkerId)!
     const pw = enriched.find((s) => s.id === preambleWorkerId)!
-    assert.equal(rw.promptMailFromRunId, 'run_sample01')
-    assert.equal(pw.isDispatchedWorkerPrompt, true)
+    assert.equal(rw.promptDelegationVerified === true, false)
+    assert.equal(pw.promptDelegationVerified === true, false)
 
     // Seed jitterDoneId as already done first, then bump updatedAt by +1ms with identical reply.
-    const baseStore = reconcileSessions(
+    const acceptedSession = enriched.find((s) => s.id === jitterDoneId)!
+    const baseStore = markCardDone(reconcileSessions(
       { version: 1, bootstrapped: true, records: {} },
-      [enriched.find((s) => s.id === jitterDoneId)!],
-      { now, seedExistingDoneOnFirstRun: true }
-    ).store
+      [acceptedSession],
+      { now, seedExistingDoneOnFirstRun: false }
+    ).store, acceptedSession, now)
     assert.equal(baseStore.records[jitterDoneId].bucket, 'done')
 
     const jittered = enriched.map((s) => (s.id === jitterDoneId ? { ...s, updatedAt: s.updatedAt + 1 } : s))
     const res = reconcileSessions(baseStore, jittered, { now: now + 5000, seedExistingDoneOnFirstRun: true })
-    assert.equal(res.store.records[runWorkerId].bucket, 'done')
-    assert.equal(res.store.records[preambleWorkerId].bucket, 'done')
-    assert.equal(res.store.records[staleSleepingId].bucket, 'done')
+    assert.equal(res.store.records[runWorkerId].bucket, 'review')
+    assert.equal(res.store.records[preambleWorkerId].bucket, 'review')
+    assert.equal(res.store.records[staleSleepingId].bucket, 'review')
     assert.equal(res.store.records[jitterDoneId].bucket, 'done')
-    assert.equal(res.newlyInReview.length, 0)
+    assert.equal(res.newlyInReview.length, 3)
   })
 
   test('resolves structworker_ and dispatch: handles across multi-layer sub-coordinators even when worker_done overwrites prompt and paneKey suffix rotates', () => {
@@ -1073,6 +1114,7 @@ describe('review state machine', () => {
       },
       {
         dispatchId: 'ctx_leaf_01',
+        taskId: 'task_leaf_01',
         runId: 'run_sub_02',
         workerState: 'running',
         agentTerminalHandle: leafHandle,
@@ -1128,6 +1170,23 @@ describe('review state machine', () => {
           sender_pane_key: null,
           read: 1,
           created_at: new Date(10_005_000).toISOString()
+        },
+        {
+          id: 'msg_leaf_launch',
+          type: 'handoff',
+          body: 'You are working inside Orca, a multi-agent IDE. Your task ID is: task_leaf_01',
+          from_handle: subHandle,
+          to_handle: leafHandle,
+          read: 1,
+          created_at: new Date(10_008_000).toISOString()
+        },
+        {
+          id: 'msg_phase_reply',
+          type: 'worker_done',
+          body: '阶段回执',
+          from_handle: leafHandle,
+          to_handle: 'run:run_sub_02',
+          created_at: new Date(10_009_000).toISOString()
         }
       ],
       10_025_000,
@@ -1171,6 +1230,7 @@ describe('review state machine', () => {
       },
       {
         id: 'msg_leaf_done',
+          body: '终验完工',
         type: 'worker_done',
         from_handle: leafHandle,
         to_handle: 'run:run_sub_02',
@@ -1180,6 +1240,7 @@ describe('review state machine', () => {
       },
       {
         id: 'msg_sub_status',
+          body: 'Re: 集成测试',
         type: 'status',
         thread_id: 'msg_handoff',
         from_handle: subHandle,
@@ -1190,7 +1251,7 @@ describe('review state machine', () => {
       }
     ]
 
-    // Verify it resolves cleanly even when `workers` and `runs` are empty (pure inbox fallback with rotated paneKey suffix)!
+    // Inbox pane keys can recover worker identities; an actual run record confirms the coordinator target.
     const phase2 = applyWorktreeHierarchy(
       [
         session({
@@ -1254,7 +1315,9 @@ describe('review state machine', () => {
         }
       ],
       phase2Inbox,
-      10_125_000
+      10_125_000,
+      [],
+      runs
     )
 
     const sub2 = phase2.find((s) => s.id === subCoordId)!
@@ -1381,7 +1444,7 @@ describe('review state machine', () => {
     assert.equal(res.store.records[subLeafId].bucket, 'done')
   })
 
-  test('agent launch delegated session clears stale pendingHumanTurn, routes completion to Bot, and still catches subsequent direct human follow-ups', () => {
+  test('ambiguous plain launch turns remain reviewable even after upward reports and later direct follow-ups', () => {
     const botId = 'a0000001-1111-4111-8111-000000000001'
     const swarmId = 'a0000001-1111-4111-8111-000000000002'
     const plainLaunchId = 'a0000001-1111-4111-8111-000000000003'
@@ -1397,7 +1460,7 @@ describe('review state machine', () => {
 
     const shortPromptPrefix = '/swarm 在隔离目录从零构建基准测试系统并跑对照评测。'
 
-    // Step 0: Simulate legacy storage where Swarm was already misclassified as `pendingHumanTurn: true`.
+    // Step 0: A directly observed human turn is pending; a later textual guess must not erase it.
     const legacyStore = reconcileSessions(
       emptyStore(),
       [
@@ -1417,8 +1480,7 @@ describe('review state machine', () => {
     assert.equal(legacyStore.records[swarmId].pendingHumanTurn, true)
     assert.equal(legacyStore.records[swarmId].lastHumanPromptAt, 12_000_000)
 
-    // Step 1: With launch delegation map populated, reload cleans up stale `pendingHumanTurn` while Swarm is still running
-    // AND links active child onto 总控助手 while 总控助手 is on the same turn!
+    // Step 1: A parsed launch command is only text, without any runtime proof of who initiated the turn.
     const launchMap = new Map([[swarmId, parsedLaunch!]])
     const step1 = applyWorktreeHierarchy(
       [
@@ -1443,14 +1505,14 @@ describe('review state machine', () => {
     )
     const bot1 = step1.find((s) => s.id === botId)!
     const swarm1 = step1.find((s) => s.id === swarmId)!
-    assert.equal(swarm1.isAgentLaunchedDelegation, true)
-    assert.equal(swarm1.delegatedReviewerName, '总控助手')
-    assert.equal(bot1.activeChildCount, 1)
+    assert.equal(swarm1.isAgentLaunchedDelegation === true, false)
+    assert.equal(swarm1.delegatedReviewerName, undefined)
+    assert.equal(bot1.activeChildCount, 0)
 
     const r1 = reconcileSessions(legacyStore, step1, { now: 12_050_000, seedExistingDoneOnFirstRun: true })
-    assert.equal(r1.store.records[swarmId].pendingHumanTurn, false)
-    assert.equal(r1.store.records[swarmId].lastHumanPromptAt, null)
-    assert.ok(r1.store.records[swarmId].agentDelegatedPromptHash)
+    assert.equal(r1.store.records[swarmId].pendingHumanTurn, true)
+    assert.equal(r1.store.records[swarmId].lastHumanPromptAt, 12_000_000)
+    assert.equal(r1.store.records[swarmId].agentDelegatedPromptHash, null)
 
     // Step 1b: Once the user starts a brand-new direct human turn on 总控助手 later, earlier background Swarm does NOT deadlock 总控助手!
     const step1b = applyWorktreeHierarchy(
@@ -1476,8 +1538,8 @@ describe('review state machine', () => {
     )
     assert.equal(step1b.find((s) => s.id === botId)!.activeChildCount, 0)
 
-    // Step 2: Even an `agent launch` session whose prompt had NO detectable callback text (so `pendingHumanTurn = true`)
-    // is cleanly routed to `done` once it sends `status` to 总控助手 with NO mid-turn interleaved delegation!
+    // Step 2: A plain launch prompt is indistinguishable from a direct human turn.
+    // A later status report cannot retroactively establish who authored it or accept it for the user.
     const plainWorking = reconcileSessions(
       r1.store,
       [
@@ -1525,7 +1587,7 @@ describe('review state machine', () => {
       12_420_000
     )
     const r2 = reconcileSessions(plainWorking, plainReported, { now: 12_420_000, seedExistingDoneOnFirstRun: true })
-    assert.equal(r2.store.records[plainLaunchId].bucket, 'done')
+    assert.equal(r2.store.records[plainLaunchId].bucket, 'review')
 
     // Step 3: Later, the user directly types a follow-up question into `plainLaunchId` (no new status sent) -> MUST enter review!
     const humanFollowUp = plainReported.map((s) =>
@@ -1543,7 +1605,7 @@ describe('review state machine', () => {
     assert.equal(r3.store.records[plainLaunchId].bucket, 'review')
   })
 
-  test('extractSessionIdFromPaneKey, ellipsis click retry detector, and narrow tab / bare sidebar matching work reliably', () => {
+  test('exact navigation candidates work and truncated or undecorated ambiguous titles are refused', () => {
     assert.equal(
       extractSessionIdFromPaneKey('structured-agent-session-80000001-1111-4111-8111-000000000002:old-conv-suffix'),
       '80000001-1111-4111-8111-000000000002'
@@ -1558,23 +1620,22 @@ describe('review state machine', () => {
     assert.equal(shouldFallbackToNextClickCandidate('element 441 has no clickable frame; no click was sent'), true)
     assert.equal(shouldFallbackToNextClickCandidate('permission denied'), false)
 
-    // Priority-ordered multi-candidate matching skips offscreen sidebar rows when a tab candidate exists (or vice versa)
+    // Only the exact tab establishes a candidate; composite sidebar labels are not identities.
     const multiTree = [
       '441 outline row 工作中 多路并行构建与对照测试 - 正在运行',
       '204 sortable 完成 多路并行构建与对照测试 关闭选项卡 多路并行构建与对照测试'
     ].join('\n')
     assert.deepEqual(findChatElementsInTree(multiTree, '多路并行构建与对照测试'), [
-      { index: 204, via: 'tab' },
-      { index: 441, via: 'sidebar' }
+      { index: 204, via: 'tab' }
     ])
 
-    // Narrow 8-char ellipsized tab match
+    // An 8-character truncated tab cannot establish exact identity.
     const narrowTabTree = '204 sortable 完成 多路并行构建与对… 关闭选项卡 多路并行构建与对…'
-    assert.deepEqual(findChatElementInTree(narrowTabTree, '多路并行构建与对照测试'), { index: 204, via: 'tab' })
+    assert.equal(findChatElementInTree(narrowTabTree, '多路并行构建与对照测试'), null)
 
     // Bare sidebar outline row without ` - <preview>` suffix (e.g. brand-new chat with empty reply)
     const bareSidebarTree = '88 outline row 工作中 审查看板插件主控 model-pro 1m'
-    assert.deepEqual(findChatElementInTree(bareSidebarTree, '审查看板插件主控'), { index: 88, via: 'sidebar' })
+    assert.equal(findChatElementInTree(bareSidebarTree, '审查看板插件主控'), null)
 
     // Parsed structworker_ and dispatch: handles from mail envelopes
     const swParsed = parseInterAgentPrompt(
@@ -1583,5 +1644,240 @@ describe('review state machine', () => {
     assert.equal(swParsed?.fromStructWorkerHandle, 'structworker_80000001-aaaa-4aaa-8aaa-000000000003')
     const dispParsed = parseInterAgentPrompt('──── From: DISPATCH (dispatch:ctx_sub_latest) (handoff) ──── hi')
     assert.equal(dispParsed?.fromDispatchHandle, 'dispatch:ctx_sub_latest')
+  })
+})
+
+describe('durable unresolved review queue', () => {
+  test('retains missing review and working cards beyond seven days with identity only', () => {
+    const review = session({
+      id: 'missing-review',
+      prompt: 'PRIVATE_PROMPT_DO_NOT_PERSIST',
+      lastAssistantMessage: 'PRIVATE_REPLY_DO_NOT_PERSIST'
+    })
+    const working = session({ id: 'missing-working', rawState: 'working', title: '仍未结束的工作' })
+    const accepted = session({ id: 'accepted', title: '已确认的工作' })
+    const initial = reconcileSessions(emptyStore(), [review, working, accepted], {
+      now: 1000,
+      seedExistingDoneOnFirstRun: false
+    })
+    const done = markCardDone(initial.store, accepted, 2000)
+    const afterMonth = reconcileSessions(done, [], { now: 30 * 86400000, seedExistingDoneOnFirstRun: true })
+    assert.equal(afterMonth.store.records['missing-review'].bucket, 'review')
+    assert.equal(afterMonth.store.records['missing-working'].bucket, 'review')
+    assert.equal(afterMonth.store.records.accepted, undefined)
+    const result = buildCards(afterMonth.store, [], [])
+    assert.equal(result.cards.length, 2)
+    assert.equal(result.counts.review, 2)
+    assert.equal(result.counts.working, 0)
+    assert.equal(result.cards.every((card) => card.unavailable === true), true)
+    assert.equal(result.cards.find((card) => card.id === review.id)?.title, review.title)
+    assert.equal(result.cards.find((card) => card.id === working.id)?.title, working.title)
+    assert.equal(result.cards.every((card) => card.replyPreview === ''), true)
+    const persisted = JSON.stringify(afterMonth.store)
+    assert.equal(persisted.includes('PRIVATE_PROMPT_DO_NOT_PERSIST'), false)
+    assert.equal(persisted.includes('PRIVATE_REPLY_DO_NOT_PERSIST'), false)
+    assert.deepEqual(Object.keys(afterMonth.store.records[review.id].snapshot!).sort(),
+      ['agent', 'kind', 'paneKey', 'repo', 'title', 'workspace', 'worktreeId'].sort())
+  })
+
+  test('legacy unresolved records without snapshots remain visible by session ID', () => {
+    const s = session({ id: 'legacy-missing' })
+    const seeded = reconcileSessions(emptyStore(), [s], { now: 1000, seedExistingDoneOnFirstRun: false })
+    delete seeded.store.records[s.id].snapshot
+    const later = reconcileSessions(seeded.store, [], { now: 60 * 86400000, seedExistingDoneOnFirstRun: true })
+    const { cards } = buildCards(later.store, [], [])
+    assert.equal(cards.length, 1)
+    assert.equal(cards[0].unavailable, true)
+    assert.ok(cards[0].title.includes(s.id))
+    assert.equal(cards[0].workspace, '未知工作区')
+  })
+
+  test('a missing card is explicitly archivable, while reappearing blocked work still requires a decision', () => {
+    const blocked = session({ id: 'blocked-missing', rawState: 'blocked' })
+    const seeded = reconcileSessions(emptyStore(), [blocked], { now: 1000, seedExistingDoneOnFirstRun: false })
+    const missing = reconcileSessions(seeded.store, [], { now: 2000, seedExistingDoneOnFirstRun: true })
+    assert.equal(buildCards(missing.store, [], []).cards[0].needsDecision, false)
+    const accepted = markRetainedCardDone(missing.store, blocked.id, 3000)
+    assert.equal(accepted.records[blocked.id].bucket, 'done')
+    assert.equal(buildCards(accepted, [], []).cards.length, 0)
+    const returned = reconcileSessions(accepted, [blocked], { now: 4000, seedExistingDoneOnFirstRun: true })
+    const card = buildCards(returned.store, [blocked], []).cards[0]
+    assert.equal(card.bucket, 'review')
+    assert.equal(card.needsDecision, true)
+    assert.equal(card.unavailable, false)
+  })
+
+  test('reappearing live work replaces retained card without duplication or losing its review state', () => {
+    const s = session({ id: 'returns' })
+    const seeded = reconcileSessions(emptyStore(), [s], { now: 1000, seedExistingDoneOnFirstRun: false })
+    const missing = reconcileSessions(seeded.store, [], { now: 2000, seedExistingDoneOnFirstRun: true })
+    const restored = { ...s, title: '会话恢复后的名称' }
+    const returned = reconcileSessions(missing.store, [restored], { now: 3000, seedExistingDoneOnFirstRun: true })
+    const { cards } = buildCards(returned.store, [restored], [])
+    assert.equal(cards.length, 1)
+    assert.equal(cards[0].bucket, 'review')
+    assert.equal(cards[0].unavailable, false)
+    assert.equal(cards[0].title, restored.title)
+    const active = { ...restored, rawState: 'working' as const }
+    const resumed = reconcileSessions(returned.store, [active], { now: 4000, seedExistingDoneOnFirstRun: true })
+    assert.equal(resumed.store.records[s.id].bucket, 'working')
+  })
+
+  test('first-run historical seeding never auto-accepts later historical discoveries', () => {
+    const first = session({ id: 'first-history', updatedAt: 1000 })
+    const initial = reconcileSessions(emptyStore(), [first], { now: 2000000, seedExistingDoneOnFirstRun: true })
+    assert.equal(initial.store.records[first.id].bucket, 'done')
+    const later = session({ id: 'later-history', updatedAt: 1000 })
+    const discovered = reconcileSessions(initial.store, [first, later], { now: 3000000, seedExistingDoneOnFirstRun: true })
+    assert.equal(discovered.store.records[first.id].bucket, 'done')
+    assert.equal(discovered.store.records[later.id].bucket, 'review')
+    assert.deepEqual(discovered.newlyInReview.map((s) => s.id), [later.id])
+  })
+
+  test('a child handoff timeout explicitly marks the missing summary until a changed reply arrives', () => {
+    const parent = session({ id: 'summary-parent', activeChildCount: 1, lastAssistantMessage: '还在等子任务' })
+    const waiting = reconcileSessions(emptyStore(), [parent], { now: 1000, seedExistingDoneOnFirstRun: false })
+    const cleared = { ...parent, activeChildCount: 0 }
+    const grace = reconcileSessions(waiting.store, [cleared], { now: 2000, seedExistingDoneOnFirstRun: false })
+    const timedOut = reconcileSessions(grace.store, [cleared], { now: 48000, seedExistingDoneOnFirstRun: false })
+    assert.equal(timedOut.store.records[parent.id].bucket, 'review')
+    assert.equal(buildCards(timedOut.store, [cleared], []).cards[0].needsSummary, true)
+    const unchanged = reconcileSessions(timedOut.store, [cleared], { now: 63000, seedExistingDoneOnFirstRun: false })
+    assert.equal(unchanged.store.records[parent.id].needsSummary, true)
+    const final = { ...cleared, lastAssistantMessage: '最终总结已完成', updatedAt: 64000 }
+    const summarized = reconcileSessions(unchanged.store, [final], { now: 64000, seedExistingDoneOnFirstRun: false })
+    assert.equal(summarized.store.records[parent.id].bucket, 'review')
+    assert.equal(summarized.store.records[parent.id].needsSummary, false)
+    const earlyFinal = reconcileSessions(grace.store, [final], { now: 10000, seedExistingDoneOnFirstRun: false })
+    assert.equal(earlyFinal.store.records[parent.id].needsSummary, false)
+  })
+})
+
+describe('verified delegation ownership', () => {
+  test('unverified text metadata and a legacy cached prompt hash cannot hide a human answer', () => {
+    const s = session({
+      id: 'legacy-text-guess',
+      prompt: 'Please explain this command without running it',
+      isAgentLaunchedDelegation: true,
+      isDispatchedWorkerPrompt: true,
+      promptMailType: 'handoff',
+      promptMailFromRunId: 'run_example'
+    })
+    const initial = reconcileSessions(emptyStore(), [s], { now: 1000, seedExistingDoneOnFirstRun: false })
+    assert.equal(initial.store.records[s.id].bucket, 'review')
+    const legacy = markCardDone(initial.store, s, 2000)
+    legacy.records[s.id].agentDelegatedPromptHash = hashText(s.prompt!)
+    const upgraded = reconcileSessions(legacy, [s], { now: 3000, seedExistingDoneOnFirstRun: true })
+    assert.equal(upgraded.store.records[s.id].bucket, 'review')
+    assert.equal(upgraded.store.records[s.id].agentDelegatedPromptHash, null)
+    const accepted = markCardDone(upgraded.store, s, 4000)
+    const later = reconcileSessions(accepted, [s], { now: 5000, seedExistingDoneOnFirstRun: true })
+    assert.equal(later.store.records[s.id].bucket, 'done')
+  })
+
+  test('structural worker identity does not suppress a pending direct human turn', () => {
+    const working = session({
+      id: 'worker-human-turn',
+      rawState: 'working',
+      prompt: 'This is my direct follow-up question',
+      stateStartedAt: 10000,
+      hasLiveParent: true,
+      isSupervisedWorker: true,
+      delegationEvidence: 'worker'
+    })
+    const started = reconcileSessions(emptyStore(), [working], { now: 10000, seedExistingDoneOnFirstRun: false })
+    assert.equal(started.store.records[working.id].pendingHumanTurn, true)
+    const done = { ...working, rawState: 'done' as const, updatedAt: 11000, lastAssistantMessage: 'Answer for you' }
+    const result = reconcileSessions(started.store, [done], { now: 11000, seedExistingDoneOnFirstRun: false })
+    assert.equal(result.store.records[working.id].bucket, 'review')
+    const laterInference = {
+      ...done,
+      promptDelegationVerified: true,
+      isAgentLaunchedDelegation: true
+    }
+    const stillHuman = reconcileSessions(result.store, [laterInference], { now: 12000, seedExistingDoneOnFirstRun: false })
+    assert.equal(stillHuman.store.records[working.id].pendingHumanTurn, true)
+    assert.equal(stillHuman.store.records[working.id].bucket, 'review')
+  })
+
+  test('a quoted report command alone cannot establish delegated ownership', () => {
+    const ownId = '11111111-1111-4111-8111-111111111111'
+    const otherId = '22222222-2222-4222-8222-222222222222'
+    const prompt = `仅解释这条命令：orca orchestration send --to orca_session_id:${otherId} --type status`
+    const own = session({ id: ownId, paneKey: 'human-pane', rawState: 'working', updatedAt: 10000 })
+    const other = session({ id: otherId, paneKey: 'other-pane', title: '另一个闲置会话' })
+    const worktrees = [{ agents: [
+      { orcaSessionId: ownId, paneKey: 'human-pane', prompt, stateStartedAt: 10000 },
+      { orcaSessionId: otherId, paneKey: 'other-pane', prompt: '你好', stateStartedAt: 1 }
+    ] }]
+    const firstSessions = applyWorktreeHierarchy([own, other], worktrees, [], 10000, [], [])
+    const first = reconcileSessions({ ...emptyStore(), bootstrapped: true }, firstSessions,
+      { now: 10000, seedExistingDoneOnFirstRun: false })
+    const done = { ...own, rawState: 'done' as const, lastAssistantMessage: '这是一条发送状态消息的命令。', updatedAt: 11000 }
+    const lastSessions = applyWorktreeHierarchy([done, other], worktrees, [], 11000, [], [])
+    const result = reconcileSessions(first.store, lastSessions, { now: 11000, seedExistingDoneOnFirstRun: false })
+    assert.equal(result.store.records[ownId].bucket, 'review')
+  })
+
+  test('an actual upward report does not accept a pending human question', () => {
+    const working = session({
+      id: 'human-and-upstream',
+      rawState: 'working',
+      prompt: '请回答我关于这次修改的具体问题',
+      stateStartedAt: 10000,
+      hasLiveParent: true,
+      isSupervisedWorker: true,
+      lastIncomingDelegationAt: 5000
+    })
+    const started = reconcileSessions(emptyStore(), [working], { now: 10000, seedExistingDoneOnFirstRun: false })
+    const reported = {
+      ...working,
+      rawState: 'done' as const,
+      updatedAt: 12000,
+      lastAssistantMessage: '问题的答案如下；也已同步给上游。',
+      lastOutgoingAgentReplyAt: 11500,
+      lastOutgoingAgentReplyToIsBot: true
+    }
+    const result = reconcileSessions(started.store, [reported], { now: 12000, seedExistingDoneOnFirstRun: false })
+    assert.equal(result.store.records[working.id].pendingHumanTurn, true)
+    assert.equal(result.store.records[working.id].bucket, 'review')
+  })
+
+  test('a human quoting a report command in an actual child session still receives review', () => {
+    const parentId = '33333333-3333-4333-8333-333333333333'
+    const childId = '44444444-4444-4444-8444-444444444444'
+    const prompt = `仅解释这条命令：orca orchestration send --to orca_session_id:${parentId} --type status`
+    const parent = session({ id: parentId, paneKey: 'parent-pane' })
+    const child = session({ id: childId, paneKey: 'child-pane', rawState: 'working', updatedAt: 10000 })
+    const worktrees = [{ agents: [
+      { orcaSessionId: parentId, paneKey: 'parent-pane' },
+      { orcaSessionId: childId, paneKey: 'child-pane', parentPaneKey: 'parent-pane', prompt, stateStartedAt: 10000 }
+    ] }]
+    const working = applyWorktreeHierarchy([parent, child], worktrees, [], 10000, [], [])
+    assert.equal(working.find((s) => s.id === childId)!.hasLiveParent, true)
+    const first = reconcileSessions({ ...emptyStore(), bootstrapped: true }, working,
+      { now: 10000, seedExistingDoneOnFirstRun: false })
+    assert.equal(first.store.records[childId].pendingHumanTurn, true)
+    const done = { ...child, rawState: 'done' as const, lastAssistantMessage: '这是一条回传状态的命令。', updatedAt: 11000 }
+    const completed = applyWorktreeHierarchy([parent, done], worktrees, [], 11000, [], [])
+    const result = reconcileSessions(first.store, completed, { now: 11000, seedExistingDoneOnFirstRun: false })
+    assert.equal(result.store.records[childId].bucket, 'review')
+  })
+
+  test('pasting a matching worker preamble for explanation does not hide a human answer', () => {
+    const id = '55555555-5555-4555-8555-555555555555'
+    const prompt = 'You are working inside Orca, a multi-agent IDE. Your task ID is: task_real\n这是一段之前的启动提示，请解释这段文字的含义。'
+    const working = session({ id, paneKey: 'worker-pane', rawState: 'working', updatedAt: 10000 })
+    const worktrees = [{ agents: [{ orcaSessionId: id, paneKey: 'worker-pane', prompt, stateStartedAt: 10000 }] }]
+    const workers = [{ taskId: 'task_real', resource: { endpointIncarnation: `structured:${id}` } }]
+    const firstSessions = applyWorktreeHierarchy([working], worktrees, [], 10000, workers, [])
+    assert.equal(firstSessions[0].isSupervisedWorker, true)
+    const first = reconcileSessions({ ...emptyStore(), bootstrapped: true }, firstSessions,
+      { now: 10000, seedExistingDoneOnFirstRun: false })
+    assert.equal(first.store.records[id].pendingHumanTurn, true)
+    const done = { ...working, rawState: 'done' as const, lastAssistantMessage: '这段提示指定了任务编号。', updatedAt: 11000 }
+    const completed = applyWorktreeHierarchy([done], worktrees, [], 11000, workers, [])
+    const result = reconcileSessions(first.store, completed, { now: 11000, seedExistingDoneOnFirstRun: false })
+    assert.equal(result.store.records[id].bucket, 'review')
   })
 })

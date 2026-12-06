@@ -4,6 +4,12 @@
 // -> done (已完成, explicit manual sign-off).
 import type { LiveSession, RawAgentState, ReviewBucket, ReviewCard, WorkspaceOption } from './protocol'
 
+/** Last known identity only. Never persist prompt text, reply text, or a reply preview. */
+export type StoredSessionSnapshot = Pick<
+  LiveSession,
+  'kind' | 'agent' | 'worktreeId' | 'workspace' | 'repo' | 'paneKey' | 'title'
+>
+
 export interface StoredSessionRecord {
   id: string
   bucket: ReviewBucket
@@ -26,16 +32,18 @@ export interface StoredSessionRecord {
   lastPromptHash?: string | null
   lastHumanPromptAt?: number | null
   pendingHumanTurn?: boolean
-  /** Prompt hash recognized as an agent-launched delegation (survives restarts/transcript scrolling until prompt changes). */
+  /** Cached prompt hash; it never establishes delegation without current verified runtime evidence. */
   agentDelegatedPromptHash?: string | null
   manualReopenAt?: number | null
+  snapshot?: StoredSessionSnapshot
+  needsSummary?: boolean
   lastSeenAt: number
 }
 
 export interface PersistedReviewStore {
   version: 1
   bootstrapped: boolean
-  /** One-time migration flag to clear legacy pre-v2 misclassified `pendingHumanTurn` on active delegated handoffs. */
+  /** Legacy storage compatibility marker. Migrations must not discard an observed human turn. */
   delegationMigrationV3?: boolean
   records: Record<string, StoredSessionRecord>
 }
@@ -44,8 +52,23 @@ const PRUNE_AFTER_MS = 7 * 24 * 60 * 60 * 1000
 const QUICK_REPLY_GRACE_MS = 20_000
 const CHILD_HANDOFF_GRACE_MS = 45_000
 const COLD_AGENT_REPLY_WINDOW_MS = 3 * 60 * 1000
-const STALE_DISCOVERY_MS = 10 * 60 * 1000
 const TIMESTAMP_JITTER_MS = 5_000
+
+function sessionSnapshot(s: LiveSession): StoredSessionSnapshot {
+  return {
+    kind: s.kind,
+    agent: s.agent,
+    worktreeId: s.worktreeId,
+    workspace: s.workspace,
+    repo: s.repo,
+    paneKey: s.paneKey,
+    title: s.title
+  }
+}
+
+function hasVerifiedPromptDelegation(s: LiveSession): boolean {
+  return Boolean(s.promptDelegationVerified && s.delegationEvidence)
+}
 
 export function emptyStore(): PersistedReviewStore {
   return { version: 1, bootstrapped: false, delegationMigrationV3: true, records: {} }
@@ -174,8 +197,7 @@ function clearPendingFields(): Pick<
 function computeHumanTurnTracking(
   s: LiveSession,
   old: StoredSessionRecord | undefined,
-  now: number,
-  runLegacyDelegationMigration = false
+  now: number
 ): {
   promptHash: string | null
   humanPromptAt: number | null
@@ -187,39 +209,21 @@ function computeHumanTurnTracking(
   const promptText = (s.prompt || '').trim()
   const promptHash = promptText ? hashText(promptText) : (old?.lastPromptHash ?? null)
   const promptChanged = Boolean(old?.lastPromptHash && promptHash && old.lastPromptHash !== promptHash)
-  const isMailPrompt = Boolean(s.promptMailType)
-  const isWorkerPrompt = Boolean(s.isDispatchedWorkerPrompt)
+  const verifiedPrompt = hasVerifiedPromptDelegation(s)
+  const isMailPrompt = verifiedPrompt && Boolean(s.promptMailType)
+  const isWorkerPrompt = verifiedPrompt && Boolean(s.isDispatchedWorkerPrompt)
   const persistedDelegatedPrompt = Boolean(
-    !promptChanged && old?.agentDelegatedPromptHash && promptHash && old.agentDelegatedPromptHash === promptHash
+    verifiedPrompt && !promptChanged && old?.agentDelegatedPromptHash && promptHash && old.agentDelegatedPromptHash === promptHash
   )
-  const isAgentDelegatedPrompt = Boolean(s.isAgentLaunchedDelegation) || persistedDelegatedPrompt
+  const isAgentDelegatedPrompt = (verifiedPrompt && Boolean(s.isAgentLaunchedDelegation)) || persistedDelegatedPrompt
   let humanPromptAt = old?.lastHumanPromptAt ?? null
   // Only carry `pendingHumanTurn` when a real human prompt/reopen was recorded (`humanPromptAt !== null`),
   // so an agent-reviewed worker that previously slipped into `review` can be cleanly evicted on reload.
   let pendingHumanTurn = Boolean(old?.pendingHumanTurn && humanPromptAt !== null)
   const manualReopenAt = old?.manualReopenAt ?? null
 
-  if (isAgentDelegatedPrompt && !promptChanged && !manualReopenAt) {
-    // Clean up legacy misclassified `pendingHumanTurn` on an agent-launched delegation session (same prompt hash).
-    pendingHumanTurn = false
-    humanPromptAt = null
-  }
-
-  // One-time upgrade migration: clear pre-v2 stale `pendingHumanTurn` on a non-Bot session that was launched via
-  // `agent launch` before launch-prompt detection existed and is now actively running a Bot/coordinator `handoff`
-  // (having already reported back to its upstream Bot/coordinator with no manual reopen).
-  if (
-    runLegacyDelegationMigration &&
-    pendingHumanTurn &&
-    !manualReopenAt &&
-    !s.botName &&
-    (s.rawState === 'working' || (s.activeChildCount ?? 0) > 0) &&
-    (s.promptMailType || '').toLowerCase() === 'handoff' &&
-    (s.lastOutgoingAgentReplyAt ?? 0) >= (humanPromptAt ?? 0)
-  ) {
-    pendingHumanTurn = false
-    humanPromptAt = null
-  }
+  // A newly inferred parent, prompt pattern, or upgrade migration cannot erase an
+  // already observed direct human question. Explicit acceptance/reply ends that turn.
 
   if (promptText && !isMailPrompt && !isWorkerPrompt && !isAgentDelegatedPrompt) {
     const repeatFastTurn =
@@ -266,6 +270,7 @@ export function isAgentReviewedTurn(
   const outReplyAt = s.lastOutgoingAgentReplyAt ?? 0
   const inDelegAt = s.lastIncomingDelegationAt ?? 0
   const humanAt = lastHumanPromptAt ?? 0
+  const verifiedPrompt = hasVerifiedPromptDelegation(s)
 
   // 0a. Manual reopen always wins until a newer reply/update supersedes it.
   if (manualReopenAt && manualReopenAt >= Math.max(s.updatedAt, outReplyAt, inDelegAt)) {
@@ -282,17 +287,9 @@ export function isAgentReviewedTurn(
         ? s.updatedAt >= outReplyAt - 5_000 && s.updatedAt - outReplyAt <= COLD_AGENT_REPLY_WINDOW_MS
         : false)
 
-  // 0b. Direct human turn vs agent-launched session reporting back to Bot/coordinator:
-  // - If an upstream delegation interleaved AFTER the human started typing (`inDelegAt > humanAt`),
-  //   NEVER swallow the user's unanswered direct question (even if the agent replied to the injected mail).
-  // - Otherwise, if a non-Bot session that started with a plain non-mail prompt (e.g. `agent launch` by a coordinator Bot)
-  //   explicitly sent an upward status/worker_done/answer/merge_ready report during THIS turn,
-  //   route review to the upstream recipient instead of trapping it in the human review queue.
-  const hasInterleavedDelegation = humanAt > 0 && inDelegAt > humanAt
+  // A report sent to another agent does not accept the human's outstanding turn.
+  // Ambiguous plain launch prompts remain reviewable until the user explicitly accepts them.
   if (pendingHumanTurn && humanAt > 0) {
-    if (!s.botName && sentReplyThisTurn && !hasInterleavedDelegation) {
-      return true
-    }
     return false
   }
 
@@ -301,10 +298,12 @@ export function isAgentReviewedTurn(
   if (
     s.hasLiveParent ||
     s.isSupervisedWorker ||
-    s.isAgentLaunchedDelegation ||
-    persistedAgentDelegatedPrompt ||
-    s.promptMailFromRunId ||
-    s.isDispatchedWorkerPrompt
+    (verifiedPrompt && (
+      s.isAgentLaunchedDelegation ||
+      persistedAgentDelegatedPrompt ||
+      s.promptMailFromRunId ||
+      s.isDispatchedWorkerPrompt
+    ))
   ) {
     return true
   }
@@ -317,7 +316,7 @@ export function isAgentReviewedTurn(
   if (sentReplyThisTurn) return true
 
   // 3. Current turn was triggered by an Orca inter-agent mail envelope (`──── From: ... (<type>) ────`).
-  const mailType = (s.promptMailType || '').toLowerCase()
+  const mailType = verifiedPrompt ? (s.promptMailType || '').toLowerCase() : ''
   if (mailType) {
     // 3a. Direct question/handoff/directive/dispatch from another agent/Bot -> requester reviews it.
     if (mailType === 'question' || mailType === 'handoff' || mailType === 'directive' || mailType === 'dispatch') {
@@ -362,7 +361,6 @@ export function reconcileSessions(
   const liveIds = new Set<string>()
   const newlyInReview: LiveSession[] = []
   const isFirstRun = !prev.bootstrapped
-  const runLegacyDelegationMigration = !prev.delegationMigrationV3 && sessions.length > 0
 
   for (const s of sessions) {
     liveIds.add(s.id)
@@ -370,14 +368,19 @@ export function reconcileSessions(
     const replyHash = hashText(s.lastAssistantMessage)
     const activeChildren = s.activeChildCount ?? 0
     const { promptHash, humanPromptAt, pendingHumanTurn, agentDelegatedPromptHash, manualReopenAt, promptChanged } =
-      computeHumanTurnTracking(s, old, options.now, runLegacyDelegationMigration)
+      computeHumanTurnTracking(s, old, options.now)
     const promptMeta = {
       lastPromptHash: promptHash,
       lastHumanPromptAt: humanPromptAt,
       pendingHumanTurn,
       agentDelegatedPromptHash,
-      manualReopenAt
+      manualReopenAt,
+      snapshot: sessionSnapshot(s),
+      needsSummary: false
     }
+    // Older versions persisted prompt-text guesses as delegated ownership. Do not keep
+    // an unverified guess silently accepted forever after upgrading.
+    const rejectedLegacyDelegation = Boolean(old?.agentDelegatedPromptHash && !hasVerifiedPromptDelegation(s))
     let record: StoredSessionRecord
 
     // Rule A: Blocked / waiting always needs human attention immediately (even on a subordinate/delegated session).
@@ -456,10 +459,8 @@ export function reconcileSessions(
       // Seed quietly into `done` when:
       // - Initial bootstrap on first run (`isFirstRun && seedExistingDoneOnFirstRun`)
       // - Brand-new empty chat/terminal with no assistant reply yet
-      // - A sleeping historical chat (>10 min old) that just reappeared in Orca's list when user opened an old workspace
-      const isStaleHistoricalRediscovery =
-        options.seedExistingDoneOnFirstRun && s.updatedAt > 0 && options.now - s.updatedAt > STALE_DISCOVERY_MS
-      if ((isFirstRun && options.seedExistingDoneOnFirstRun) || s.lastAssistantMessage.trim() === '' || isStaleHistoricalRediscovery) {
+      // Later discoveries are not implicitly accepted: they may be unresolved human work.
+      if ((isFirstRun && options.seedExistingDoneOnFirstRun) || s.lastAssistantMessage.trim() === '') {
         record = {
           id: s.id,
           bucket: 'done',
@@ -493,7 +494,7 @@ export function reconcileSessions(
         if (!isFirstRun) newlyInReview.push(s)
       }
     } else if (old.bucket === 'done') {
-      if (hasNewerReply(s, replyHash, old.completedTurnAt, old.completedReplyHash, promptChanged)) {
+      if (rejectedLegacyDelegation || hasNewerReply(s, replyHash, old.completedTurnAt, old.completedReplyHash, promptChanged)) {
         record = {
           ...old,
           bucket: 'review',
@@ -563,6 +564,7 @@ export function reconcileSessions(
             completedReplyHash: null,
             ...clearPendingFields(),
             ...promptMeta,
+            needsSummary: true,
             lastSeenAt: options.now
           }
           newlyInReview.push(s)
@@ -637,6 +639,7 @@ export function reconcileSessions(
         reviewSinceAt: replyChanged ? options.now : (old.reviewSinceAt ?? (s.updatedAt > 0 ? s.updatedAt : options.now)),
         ...clearPendingFields(),
         ...promptMeta,
+        needsSummary: Boolean(old.needsSummary && !replyChanged),
         lastSeenAt: options.now
       }
     }
@@ -646,7 +649,15 @@ export function reconcileSessions(
 
   for (const [id, rec] of Object.entries(prev.records)) {
     if (liveIds.has(id)) continue
-    if (options.now - rec.lastSeenAt <= PRUNE_AFTER_MS) {
+    if (rec.bucket !== 'done') {
+      // An absent session is not proof of completion. Keep unresolved work visible,
+      // including legacy records without identity snapshots, until explicitly handled.
+      nextRecords[id] = {
+        ...rec,
+        bucket: 'review',
+        reviewSinceAt: rec.reviewSinceAt ?? options.now
+      }
+    } else if (options.now - rec.lastSeenAt <= PRUNE_AFTER_MS) {
       nextRecords[id] = rec
     }
   }
@@ -683,7 +694,10 @@ export function markCardDone(
     ...clearPendingFields(),
     lastPromptHash: session.prompt?.trim() ? hashText(session.prompt) : (existing?.lastPromptHash ?? null),
     pendingHumanTurn: false,
+    agentDelegatedPromptHash: null,
     manualReopenAt: null,
+    snapshot: sessionSnapshot(session),
+    needsSummary: false,
     lastSeenAt: now
   }
   return {
@@ -692,6 +706,37 @@ export function markCardDone(
     records: {
       ...prev.records,
       [session.id]: existing ? { ...existing, ...nextRecord } : nextRecord
+    }
+  }
+}
+
+/** Explicitly archives a retained unavailable card without pretending the agent replied or finished. */
+export function markRetainedCardDone(
+  prevInput: PersistedReviewStore,
+  id: string,
+  now: number
+): PersistedReviewStore {
+  const prev = normalizeStore(prevInput)
+  const old = prev.records[id]
+  if (!old) return prev
+  return {
+    ...prev,
+    records: {
+      ...prev.records,
+      [id]: {
+        ...old,
+        bucket: 'done',
+        reviewSinceAt: null,
+        completedAt: now,
+        completedTurnAt: old.lastUpdatedAt,
+        completedReplyHash: old.lastReplyHash,
+        ...clearPendingFields(),
+        pendingHumanTurn: false,
+        agentDelegatedPromptHash: null,
+        manualReopenAt: null,
+        needsSummary: false,
+        lastSeenAt: now
+      }
     }
   }
 }
@@ -719,6 +764,8 @@ export function reopenCardToReview(
     lastHumanPromptAt: now,
     pendingHumanTurn: true,
     manualReopenAt: now,
+    snapshot: sessionSnapshot(session),
+    needsSummary: Boolean(existing?.needsSummary),
     lastSeenAt: now
   }
   return {
@@ -765,6 +812,8 @@ export function markCardWorking(
     pendingHumanTurn: true,
     agentDelegatedPromptHash: null,
     manualReopenAt: null,
+    snapshot: sessionSnapshot(originalSession),
+    needsSummary: false,
     lastSeenAt: now
   }
   return {
@@ -784,6 +833,7 @@ export function buildCards(
 ): { cards: ReviewCard[]; workspaces: WorkspaceOption[]; counts: { review: number; working: number; done: number } } {
   const cards: ReviewCard[] = []
   const wsMap = new Map<string, WorkspaceOption>()
+  const liveIds = new Set(sessions.map((s) => s.id))
 
   for (const s of sessions) {
     if (isWorkspaceHidden(s.workspace, hiddenWorkspaces)) continue
@@ -807,6 +857,8 @@ export function buildCards(
       needsDecision,
       activeChildCount,
       waitingForChildren,
+      unavailable: false,
+      needsSummary: Boolean(rec?.needsSummary),
       ...(delegatedReviewerName ? { delegatedReviewerName } : {}),
       worktreeId: s.worktreeId,
       workspace: s.workspace,
@@ -819,15 +871,46 @@ export function buildCards(
       completedAt: rec?.completedAt ?? null
     })
 
-    const ws = wsMap.get(s.workspace) ?? {
-      name: s.workspace,
-      repo: s.repo,
+  }
+
+  for (const rec of Object.values(store.records)) {
+    if (liveIds.has(rec.id) || rec.bucket === 'done') continue
+    const last = rec.snapshot
+    const workspace = last?.workspace || '未知工作区'
+    if (isWorkspaceHidden(workspace, hiddenWorkspaces)) continue
+    cards.push({
+      id: rec.id,
+      kind: last?.kind ?? 'chat',
+      agent: last?.agent || 'agent',
+      rawState: rec.lastRawState,
+      bucket: 'review',
+      needsDecision: false,
+      activeChildCount: 0,
+      waitingForChildren: false,
+      unavailable: true,
+      needsSummary: Boolean(rec.needsSummary),
+      worktreeId: last?.worktreeId || '',
+      workspace,
+      repo: last?.repo || '',
+      paneKey: last?.paneKey || '',
+      title: last?.title || `未能找到的会话 ${rec.id}`,
+      replyPreview: '',
+      updatedAt: rec.lastUpdatedAt,
+      reviewSinceAt: rec.reviewSinceAt,
+      completedAt: null
+    })
+  }
+
+  for (const card of cards) {
+    const ws = wsMap.get(card.workspace) ?? {
+      name: card.workspace,
+      repo: card.repo,
       reviewCount: 0,
       workingCount: 0
     }
-    if (bucket === 'review') ws.reviewCount += 1
-    if (bucket === 'working') ws.workingCount += 1
-    wsMap.set(s.workspace, ws)
+    if (card.bucket === 'review') ws.reviewCount += 1
+    if (card.bucket === 'working') ws.workingCount += 1
+    wsMap.set(card.workspace, ws)
   }
 
   cards.sort((a, b) => {

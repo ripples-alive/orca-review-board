@@ -145,3 +145,57 @@ test('filters cards by workspace selection and shows Completed only when enabled
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.warnings, [])
 })
+
+test('unavailable review cards keep their identity and expose only explicit record archiving', async () => {
+  const sample = sampleSnapshot()
+  const snap: BoardSnapshot = {
+    ...sample,
+    cards: [{ ...sample.cards[0], unavailable: true }],
+    counts: { review: 1, working: 0, done: 0 }
+  }
+  let archived = ''
+  panel = await mount(panelModule, { host: mockHost({ requests: {
+    'board.get': () => snap,
+    'card.complete': (input: unknown) => {
+      archived = (input as { id: string }).id
+      return { ok: true, snapshot: { ...snap, cards: [], counts: { review: 0, working: 0, done: 0 } } }
+    }
+  } }) })
+  assert.ok(panel.find({ text: /首页导航改版/ }))
+  assert.ok(panel.find({ text: /会话暂不可用/ }))
+  assert.equal(panel.find({ role: 'button', text: /^回复$/ }), null)
+  assert.equal(panel.find({ role: 'button', text: /^看全文$/ }), null)
+  assert.equal(panel.find({ role: 'button', text: /^去查看$/ }), null)
+  await panel.press({ role: 'button', text: /^归档记录$/ })
+  assert.equal(archived, 'c-review')
+  assert.equal(panel.find({ text: /首页导航改版/ }), null)
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.refusals, [])
+})
+
+test('missing final synthesis and partial metadata are clearly distinguished from a completed reply', async () => {
+  const sample = sampleSnapshot()
+  const snap: BoardSnapshot = {
+    ...sample,
+    cards: [{ ...sample.cards[0], needsSummary: true }],
+    warnings: ['编排历史读取不完整'],
+    counts: { review: 1, working: 0, done: 0 }
+  }
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'board.get': () => snap } }) })
+  assert.ok(panel.find({ text: /^待确认收尾$/ }))
+  assert.ok(panel.find({ text: /尚未检测到主控的新总结/ }))
+  assert.ok(panel.find({ text: /编排历史读取不完整/ }))
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+})
+
+test('ambiguous conversation navigation explains the refusal in the panel', async () => {
+  panel = await mount(panelModule, { host: mockHost({ requests: {
+    'board.get': () => sampleSnapshot(),
+    'card.open': () => ({ ok: false, message: '存在同名对话，请手动选择' })
+  } }) })
+  await panel.press({ role: 'button', text: /^去查看$/ })
+  assert.ok(panel.find({ text: /存在同名对话，请手动选择/ }))
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.refusals, [])
+})

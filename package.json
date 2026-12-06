@@ -1,0 +1,12 @@
+{
+  "name": "orca-review-board",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node scripts/test.mjs",
+    "test:offline": "node scripts/test.mjs --offline"
+  },
+  "engines": {
+    "node": ">=20.6.0"
+  }
+}

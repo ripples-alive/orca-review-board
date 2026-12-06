@@ -106,7 +106,7 @@ test('worker transitions working -> review, supports complete/reopen/reply, and 
   assert.equal(openRes.message, undefined)
   assert.equal(worker.host.callsOf('workspace.open').length, 1)
   assert.deepEqual(cli.focusedTabs, ['首页导航改版'])
-  assert.deepEqual(cli.focusedTabOptions, [{ initialDelayMs: 180 }])
+  assert.deepEqual(cli.focusedTabOptions, [{ initialDelayMs: 180, session: sessionsRef.list[0] }])
 
   const snapAfterOpen = await worker.request('board.get', {})
   assert.equal(snapAfterOpen.cards[0].bucket, 'review')
@@ -211,4 +211,113 @@ test('card.open routes bot sessions directly through native focusBotChat without
   assert.deepEqual(cli.focusedTabs, [])
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
+})
+
+function sessionForRegression(overrides: Partial<LiveSession> = {}): LiveSession {
+  return {
+    id: 'retained-1', kind: 'chat', agent: 'codex', rawState: 'working',
+    worktreeId: 'wt-retained', workspace: '待验收项目', repo: 'review-project',
+    paneKey: 'pane-retained', title: '需要人工验收的工作',
+    lastAssistantMessage: '', updatedAt: 1000,
+    ...overrides
+  }
+}
+
+test('missing unresolved conversations remain visible and can be explicitly archived without calling the CLI', async () => {
+  const sessionsRef = { list: [sessionForRegression()] }
+  const cli = makeMockCli(sessionsRef)
+  let detailReads = 0
+  cli.readLatestReply = async () => { detailReads += 1; return { ok: true, text: 'should not read' } }
+  workerModule.__setCliAdapterForTests(cli)
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+  try {
+    await worker.request('board.get', { refresh: true })
+    sessionsRef.list = [sessionForRegression({ rawState: 'done', lastAssistantMessage: '等待验收', updatedAt: 2000 })]
+    await worker.request('board.get', { refresh: true })
+    sessionsRef.list = []
+    const missing = await worker.request('board.get', { refresh: true })
+    assert.equal(missing.counts.review, 1)
+    assert.equal(missing.cards[0].unavailable, true)
+    assert.equal(missing.cards[0].title, '需要人工验收的工作')
+
+    const detail = await worker.request('card.detail', { id: 'retained-1' })
+    const reply = await worker.request('card.reply', { id: 'retained-1', text: '继续' })
+    const open = await worker.request('card.open', { id: 'retained-1' })
+    assert.equal(detail.ok, false)
+    assert.equal(reply.ok, false)
+    assert.equal(open.ok, false)
+    assert.equal(detailReads, 0)
+    assert.equal(cli.sentReplies.length, 0)
+    assert.equal(cli.focused.length, 0)
+
+    const archived = await worker.request('card.complete', { id: 'retained-1' })
+    assert.equal(archived.ok, true)
+    assert.equal(archived.snapshot?.counts.review, 0)
+    const refreshed = await worker.request('board.get', { refresh: true })
+    assert.equal(refreshed.counts.review, 0)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('unsafe chat focus does not fall through to another title or unscoped UI click', async () => {
+  const sessionsRef = { list: [sessionForRegression()] }
+  const cli = makeMockCli(sessionsRef)
+  let focusAttempts = 0
+  workerModule.__setCliAdapterForTests({
+    ...cli,
+    async focusChatSession() {
+      focusAttempts += 1
+      return { ok: false, error: '存在同名对话，请手动选择' }
+    }
+  })
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+  try {
+    await worker.request('board.get', { refresh: true })
+    const opened = await worker.request('card.open', { id: 'retained-1' })
+    assert.equal(opened.ok, false)
+    assert.equal(opened.message, '存在同名对话，请手动选择')
+    assert.equal(focusAttempts, 1)
+    assert.deepEqual(cli.focusedTabs, [])
+    assert.deepEqual(cli.focused, [])
+    assert.equal(worker.host.callsOf('workspace.open').length, 0)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('partial orchestration warnings remain visible without discarding a successful session list', async () => {
+  const sessionsRef = { list: [sessionForRegression()] }
+  const cli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests({ ...cli, getWarnings: () => ['编排列表已截断，归属不确定的会话保留待审'] })
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+  try {
+    const snapshot = await worker.request('board.get', { refresh: true })
+    assert.equal(snapshot.cards.length, 1)
+    assert.equal(snapshot.error, null)
+    assert.deepEqual(snapshot.warnings, ['编排列表已截断，归属不确定的会话保留待审'])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('unknown detail ids never reach the CLI and live blocked cards cannot be dismissed as complete', async () => {
+  const sessionsRef = { list: [sessionForRegression({ rawState: 'blocked' })] }
+  const cli = makeMockCli(sessionsRef)
+  let detailReads = 0
+  cli.readLatestReply = async () => { detailReads += 1; return { ok: true, text: '' } }
+  workerModule.__setCliAdapterForTests(cli)
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+  try {
+    await worker.request('board.get', { refresh: true })
+    const detail = await worker.request('card.detail', { id: 'not-on-board' })
+    assert.equal(detail.ok, false)
+    assert.equal(detailReads, 0)
+    const complete = await worker.request('card.complete', { id: 'retained-1' })
+    assert.equal(complete.ok, false)
+    assert.equal((await worker.request('board.get', {})).counts.review, 1)
+  } finally {
+    await worker.deactivate()
+  }
 })

@@ -8,10 +8,13 @@ import type { LiveSession, RawAgentState } from './protocol'
 
 export interface FocusNativeChatOptions {
   initialDelayMs?: number
+  session?: LiveSession
 }
 
 export interface OrcaCliAdapter {
   listSessions(): Promise<LiveSession[]>
+  getWarnings?(): string[]
+  focusChatSession?(session: LiveSession): Promise<{ ok: boolean; error?: string }>
   focusSession(session: LiveSession): Promise<{ ok: boolean; message?: string }>
   focusBotChat(botName: string, sessionId: string): Promise<{ ok: boolean; error?: string }>
   focusNativeChatTab(
@@ -53,6 +56,12 @@ function cleanCliEnv(): Record<string, string | undefined> {
   return env
 }
 
+export type OrcaJsonRunner = (
+  args: string[],
+  timeoutMs?: number,
+  cwd?: string
+) => Promise<{ ok: boolean; result?: unknown; error?: string }>
+
 function runOrcaJson(
   args: string[],
   timeoutMs = 15000,
@@ -73,6 +82,10 @@ function runOrcaJson(
                 resolve({ ok: false, error: parsed.error?.message || stderr.trim() || 'Orca 命令执行失败' })
                 return
               }
+              if (parsed.ok !== true || !Object.prototype.hasOwnProperty.call(parsed, 'result')) {
+                resolve({ ok: false, error: 'Orca 返回了无法识别的数据，已保留上次状态' })
+                return
+              }
               resolve({ ok: true, result: parsed.result })
               return
             }
@@ -84,7 +97,7 @@ function runOrcaJson(
           resolve({ ok: false, error: stderr.trim() || err.message || '无法连接 Orca 运行时' })
           return
         }
-        resolve({ ok: true, result: null })
+        resolve({ ok: false, error: 'Orca 未返回有效 JSON，已保留上次状态' })
       }
     )
   })
@@ -124,123 +137,37 @@ export function shouldFallbackToNextClickCandidate(error: string | null | undefi
   return Boolean(error && /(?:no clickable frame|not clickable|offscreen|zero[- ]size|stale element)/i.test(error))
 }
 
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
 /**
- * Pure parser: returns all candidate clickable Orca UI elements for a native chat in strict priority order:
- * 1. Top tab bar `sortable` exact title match (`<title> 关闭选项卡|Close tab` or `<title>, 主聊天|Home Chat`)
- * 2. Top tab bar `sortable` fallback/ellipsized prefix (12 or 8 chars) or plain sortable tab
- * 3. Left sidebar `outline row` under the agent list matching `<title> - `, bare `<title>`, or short prefix
- * Never matches right-sidebar panel cards or conversation transcript text.
+ * Match only complete native tab titles. Accessibility sidebar rows concatenate status,
+ * title and reply preview without an unambiguous boundary, so they cannot safely identify a chat.
+ * The live catalog can also disambiguate a literal title that happens to resemble tab chrome.
  */
 export function findChatElementsInTree(
   treeText: string,
-  title: string
+  title: string,
+  knownTitles: readonly string[] = []
 ): { index: number; via: 'tab' | 'sidebar' }[] {
   const cleanTitle = (title || '').trim()
   if (!cleanTitle || !treeText) return []
-
-  const lines = treeText.split(/\r?\n/)
-  const escaped = escapeRegExp(cleanTitle)
-  const closePattern = new RegExp(`(?:关闭选项卡|Close tab)\\s+${escaped}\\s*$`, 'i')
-  const tabPrefixPattern = new RegExp(`(?:^|\\s)${escaped}\\s+(?:关闭选项卡|Close tab)(?:\\s|$)`, 'i')
-  const homeTabPattern = new RegExp(`(?:^|\\s)${escaped},\\s*(?:主聊天|Home Chat)`, 'i')
-  const sidebarPattern = new RegExp(`(?:^|\\s|Text:\\s*)${escaped}\\s+-\\s+`)
-  const sidebarBarePattern = new RegExp(`(?:^|\\s|Text:\\s*)${escaped}(?:\\s|$|,)`)
-
-  // Support Orca UI ellipsizing long titles in crowded tab bars or narrow sidebars.
-  const shortPrefix12 = cleanTitle.length > 14 ? cleanTitle.slice(0, 12) : ''
-  const shortPrefix8 = cleanTitle.length > 10 ? cleanTitle.slice(0, 8) : ''
-  const escapedShort12 = shortPrefix12 ? escapeRegExp(shortPrefix12) : ''
-  const escapedShort8 = shortPrefix8 ? escapeRegExp(shortPrefix8) : ''
-  const shortSidebarPattern12 = escapedShort12
-    ? new RegExp(`(?:^|\\s|Text:\\s*)${escapedShort12}[^\\n]*?(?:…|\\.\\.\\.)?\\s+-\\s+`)
-    : null
-  const shortSidebarPattern8 = escapedShort8
-    ? new RegExp(`(?:^|\\s|Text:\\s*)${escapedShort8}[^\\n]*?(?:…|\\.\\.\\.)?\\s+-\\s+`)
-    : null
-  const shortSidebarBarePattern8 = escapedShort8
-    ? new RegExp(`(?:^|\\s|Text:\\s*)${escapedShort8}[^\\n]*?(?:…|\\.\\.\\.)(?:\\s|$|,)`)
-    : null
-
-  const exactTabs: number[] = []
-  const fallbackTabs: number[] = []
-  const shortTabs12: number[] = []
-  const shortTabs8: number[] = []
-  const plainTabs: number[] = []
-  const sidebarMatches: number[] = []
-  const sidebarBareMatches: number[] = []
-  const shortSidebarMatches12: number[] = []
-  const shortSidebarMatches8: number[] = []
-  const shortSidebarBareMatches8: number[] = []
-
-  for (const line of lines) {
-    const tabMatch = line.match(/^\s*(\d+)\s+sortable\s+(.+)$/)
-    if (tabMatch) {
-      const idx = Number(tabMatch[1])
-      const label = tabMatch[2]
-      if (closePattern.test(label) || tabPrefixPattern.test(label) || homeTabPattern.test(label)) {
-        exactTabs.push(idx)
-        continue
-      }
-      const isTabChrome = /(关闭选项卡|Close tab|主聊天|Home Chat)/i.test(label)
-      if (label.includes(cleanTitle) && isTabChrome) {
-        fallbackTabs.push(idx)
-      } else if (shortPrefix12 && label.includes(shortPrefix12) && isTabChrome) {
-        shortTabs12.push(idx)
-      } else if (shortPrefix8 && label.includes(shortPrefix8) && isTabChrome) {
-        shortTabs8.push(idx)
-      } else if (
-        label.trim() === cleanTitle ||
-        label.trim().startsWith(`${cleanTitle} `) ||
-        label.includes(` ${cleanTitle}`)
-      ) {
-        plainTabs.push(idx)
-      }
-      continue
-    }
-
-    const rowMatch = line.match(/^\s*(\d+)\s+outline row\s+(.+)$/)
-    if (rowMatch) {
-      const idx = Number(rowMatch[1])
-      const label = rowMatch[2]
-      if (sidebarPattern.test(label)) {
-        sidebarMatches.push(idx)
-      } else if (sidebarBarePattern.test(label)) {
-        sidebarBareMatches.push(idx)
-      } else if (shortSidebarPattern12 && shortSidebarPattern12.test(label)) {
-        shortSidebarMatches12.push(idx)
-      } else if (shortSidebarPattern8 && shortSidebarPattern8.test(label)) {
-        shortSidebarMatches8.push(idx)
-      } else if (shortSidebarBarePattern8 && shortSidebarBarePattern8.test(label)) {
-        shortSidebarBareMatches8.push(idx)
-      }
-    }
+  const catalog = [...new Set([cleanTitle, ...knownTitles.map((item) => item.trim())])]
+  const tabs: number[] = []
+  const matches = (label: string, candidate: string): boolean => {
+    const repeated = label.match(/(?:关闭选项卡|Close tab)\s+(.+)$/i)
+    const repeatedTitle = repeated?.[1]?.trim()
+    const beforeClose = repeated ? label.slice(0, repeated.index).trim() : ''
+    const homeTitle = label.match(/^(.+?),\s*(?:主聊天|Home Chat)(?:[：:]|$)/i)?.[1]?.trim()
+    return label === candidate || homeTitle === candidate ||
+      (repeatedTitle === candidate && (beforeClose === candidate || beforeClose.endsWith(` ${candidate}`)))
   }
-
-  const ordered: { index: number; via: 'tab' | 'sidebar' }[] = []
-  const seen = new Set<number>()
-  const pushAll = (ids: number[], via: 'tab' | 'sidebar'): void => {
-    for (const id of ids) {
-      if (seen.has(id)) continue
-      seen.add(id)
-      ordered.push({ index: id, via })
-    }
+  for (const line of treeText.split(/\r?\n/)) {
+    const tab = line.match(/^\s*(\d+)\s+sortable\s+(.+)$/)
+    if (!tab) continue
+    const label = tab[2].trim()
+    const titleMatches = catalog.filter((candidate) => matches(label, candidate))
+    if (titleMatches.length === 1 && titleMatches[0] === cleanTitle) tabs.push(Number(tab[1]))
   }
-
-  pushAll(exactTabs, 'tab')
-  pushAll(fallbackTabs, 'tab')
-  pushAll(shortTabs12, 'tab')
-  pushAll(shortTabs8, 'tab')
-  pushAll(plainTabs, 'tab')
-  pushAll(sidebarMatches, 'sidebar')
-  pushAll(sidebarBareMatches, 'sidebar')
-  pushAll(shortSidebarMatches12, 'sidebar')
-  pushAll(shortSidebarMatches8, 'sidebar')
-  pushAll(shortSidebarBareMatches8, 'sidebar')
-  return ordered
+  if (tabs.length !== 1) return []
+  return [{ index: tabs[0], via: 'tab' }]
 }
 
 export function findChatElementInTree(
@@ -306,6 +233,9 @@ export type RawInboxMessage = {
   sender_pane_key?: string | null
   read?: number | boolean | null
   created_at?: string | null
+  body?: string | null
+  subject?: string | null
+  payload?: string | null
 }
 
 export type RawWorkerRow = {
@@ -340,6 +270,8 @@ export interface ParsedInterAgentPrompt {
   fromStructWorkerHandle?: string
   fromDispatchHandle?: string
   fromHandleRaw: string
+  body?: string
+  replyMessageId?: string
 }
 
 export interface ParsedDelegatedLaunchPrompt {
@@ -371,25 +303,28 @@ export function parseInterAgentPrompt(prompt: string): ParsedInterAgentPrompt | 
     fromRunId: runMatch ? runMatch[1].toLowerCase() : undefined,
     fromStructWorkerHandle: swMatch ? swMatch[1].toLowerCase() : undefined,
     fromDispatchHandle: dispMatch ? dispMatch[1].toLowerCase() : undefined,
-    fromHandleRaw: fromPart
+    fromHandleRaw: fromPart,
+    body: text.slice(m[0].length).trim(),
+    replyMessageId: text.match(/\[Reply: [^\n]*?orchestration\s+reply\s+--id\s+(msg_[a-z0-9_]+)[^\n]*\]\s*\n─{60}\s*$/i)?.[1]
   }
 }
 
-/** Detects Orca's official supervised worker launch preamble (survives Orca restarts after parentPaneKey clears). */
+/** Recognizes a worker-preamble text shape; caller must corroborate it with runtime task metadata. */
 export function isOrcaWorkerPreamble(prompt: string): boolean {
   return /^You are working inside Orca, a multi-agent IDE\.\s*Your task ID is:\s*task_/i.test((prompt || '').trimStart())
 }
 
 /**
- * Detects an explicit agent-launched delegation prompt (started via `orca agent launch` without a mail envelope)
- * that instructs the launched session to report results back to a specific upstream Bot/coordinator handle.
+ * Parses a possible report-back instruction. Commands quoted by a human also match this syntax;
+ * the result is never proof of the current prompt's origin without a matching addressed inbox request.
  */
 export function parseDelegatedLaunchPrompt(prompt: string): ParsedDelegatedLaunchPrompt | null {
   const text = (prompt || '').trim()
   if (!text) return null
 
-  const lines = text.split(/\r?\n/)
+  const lines = text.replace(/```[\s\S]*?(?:```|$)/g, '').split(/\r?\n/)
   for (const line of lines) {
+    if (/^\s*>/.test(line) || line.includes('`')) continue
     if (/orchestration\s+send\b/i.test(line)) {
       const hasReportType = /--type(?:=|\s+)["']?(?:status|worker_done|answer|merge_ready)\b/i.test(line)
       const toMatch = line.match(
@@ -421,6 +356,36 @@ export function parseDelegatedLaunchPrompt(prompt: string): ParsedDelegatedLaunc
 
 function normalizeWhitespace(text: string): string {
   return (text || '').replace(/\s+/g, ' ').trim()
+}
+
+/** Compare only known host envelope framing; appended human instructions are not part of a mail body. */
+function matchesInboxBody(parsed: ParsedInterAgentPrompt, message: RawInboxMessage): boolean {
+  let tail = (parsed.body || '').trim().replace(/\n─{60}\s*$/, '').trim()
+  if (tail.startsWith('Subject: ')) {
+    const firstNewline = tail.indexOf('\n')
+    if (firstNewline < 0 || tail.slice(9, firstNewline) !== (message.subject || '')) return false
+    tail = tail.slice(firstNewline + 1).trim()
+  }
+  const replyFooter = tail.match(/(?:^|\n)\[Reply: [^\n]*?orchestration reply --id (msg_[a-z0-9_]+)(?: --from ([^\n]+?))? --body '\.\.\.'\]$/i)
+  if (replyFooter) {
+    if (replyFooter[1] !== message.id || (replyFooter[2] && replyFooter[2] !== message.to_handle)) return false
+    tail = tail.slice(0, replyFooter.index).trim()
+  }
+  if (message.payload) {
+    const suffix = `[Payload: ${message.payload}]`
+    if (tail.endsWith(suffix)) tail = tail.slice(0, -suffix.length).trim()
+  }
+  const body = normalizeWhitespace(message.body || '')
+  const observed = normalizeWhitespace(tail)
+  if (!body || !observed) return false
+  if (body === observed) return true
+  // A visibly shortened worktree prompt may supply only the beginning of the body.
+  // Never treat arbitrary extra text after a real historical message as its original delivery.
+  if (/(?:\.\.\.|…)$/.test(observed)) {
+    const prefix = observed.replace(/(?:\.\.\.|…)$/, '').trim()
+    return prefix.length >= 32 && body.startsWith(prefix)
+  }
+  return false
 }
 
 function parseIsoMs(iso: string | null | undefined): number {
@@ -580,6 +545,7 @@ export function applyWorktreeHierarchy(
   const handleToSession = new Map<string, LiveSession>()
   const supervisedWorkerIds = new Set<string>()
   const workerRunIdsBySession = new Map<string, Set<string>>()
+  const workerTasksBySession = new Map<string, Set<string>>()
 
   const registerHandle = (handle: string | null | undefined, target: LiveSession | undefined): boolean => {
     if (!handle || !target) return false
@@ -594,6 +560,11 @@ export function applyWorktreeHierarchy(
     let added = false
     const sid = bareSessionId(target.id)
     supervisedWorkerIds.add(sid)
+    if (w.taskId) {
+      const tasks = workerTasksBySession.get(sid) ?? new Set<string>()
+      tasks.add(w.taskId.trim())
+      workerTasksBySession.set(sid, tasks)
+    }
     if (w.runId) {
       const runKey = w.runId.trim().toLowerCase()
       if (runKey) {
@@ -644,7 +615,7 @@ export function applyWorktreeHierarchy(
     }
   }
 
-  // Pass 3: Fixpoint propagation across `run-list`, `inbox` `thread_id`, `worker-list`, and `worker_done` prompt -> `run:`.
+  // Resolve only structured runtime records. Prompt text is never a source of run ownership.
   for (let pass = 0; pass < 3; pass += 1) {
     let changed = false
 
@@ -679,22 +650,6 @@ export function applyWorktreeHierarchy(
       const origTarget = resolveHandle(orig.to_handle)
       if (origTarget && m.from_handle && registerHandle(m.from_handle, origTarget)) {
         changed = true
-      }
-    }
-
-    // 3d. Infer `run:<id>` from a live session whose latest prompt is a `worker_done` from `structworker_*` / `dispatch:*`.
-    for (const s of sessions) {
-      const parsed = parsedPromptById.get(bareSessionId(s.id))
-      if (!parsed || parsed.mailType !== 'worker_done') continue
-      const senderHandle = parsed.fromStructWorkerHandle || parsed.fromDispatchHandle
-      if (!senderHandle) continue
-      for (const m of inboxMessages) {
-        if ((m.type || '').toLowerCase() !== 'worker_done') continue
-        if ((m.from_handle || '').trim().toLowerCase() !== senderHandle) continue
-        const toHandle = (m.to_handle || '').trim().toLowerCase()
-        if (toHandle.startsWith('run:') && registerHandle(toHandle, s)) {
-          changed = true
-        }
       }
     }
 
@@ -864,6 +819,24 @@ export function applyWorktreeHierarchy(
     return undefined
   }
 
+  // A mail-looking prompt is untrusted content until an actual inbox record corroborates
+  // its recipient, sender, type and body/message ID. Quoted examples must not invent parents.
+  for (const s of sessions) {
+    const sid = bareSessionId(s.id)
+    const parsed = parsedPromptById.get(sid)
+    if (!parsed) continue
+    const sender = resolvePromptSender(parsed)
+    const matched = inboxMessages.some((m) => {
+      if ((m.type || '').toLowerCase() !== parsed.mailType) return false
+      if (bareSessionId(resolveHandle(m.to_handle)?.id) !== sid) return false
+      const from = resolveHandle(m.from_handle) ?? sessionFromPaneKey(m.sender_pane_key)
+      if (!sender || !from || bareSessionId(sender.id) !== bareSessionId(from.id)) return false
+      if (parsed.replyMessageId && m.id !== parsed.replyMessageId) return false
+      return matchesInboxBody(parsed, m)
+    })
+    if (!matched) parsedPromptById.set(sid, null)
+  }
+
   // Resolve explicit agent-launched delegation targets (both from `worktree ps` prompt prefix and full transcript probe).
   const launchTargetById = new Map<string, LiveSession>()
   for (const s of sessions) {
@@ -871,6 +844,7 @@ export function applyWorktreeHierarchy(
     if (resolvedBotById.has(sid)) continue
     const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySessionId.get(sid)
     const prompt = (ps?.prompt ?? s.prompt ?? '').trim()
+    if (parseInterAgentPrompt(prompt) && !parsedPromptById.get(sid)) continue
     const detected = launchDelegationsBySessionId.get(sid) ?? (prompt ? parseDelegatedLaunchPrompt(prompt) : null)
     if (!detected) continue
     let target: LiveSession | undefined
@@ -883,7 +857,20 @@ export function applyWorktreeHierarchy(
       }
     }
     if (target && bareSessionId(target.id) !== sid) {
-      launchTargetById.set(sid, target)
+      const targetId = bareSessionId(target.id)
+      const inbox = detected.replyMessageId ? msgById.get(detected.replyMessageId) : undefined
+      const matchingInbox = inboxMessages.some((m) =>
+        DELEGATION_REQUEST_TYPES.has((m.type || '').toLowerCase()) &&
+        bareSessionId(resolveHandle(m.to_handle)?.id) === sid &&
+        bareSessionId((resolveHandle(m.from_handle) ?? sessionFromPaneKey(m.sender_pane_key))?.id) === targetId &&
+        ((inbox && m.id === inbox.id && Boolean(parsedPromptById.get(sid))) ||
+          Boolean(m.body && normalizeWhitespace(prompt) === normalizeWhitespace(m.body)))
+      )
+      // Parent/worker metadata proves session topology, not who authored this new prompt.
+      // A copied report command in an existing child must still become a human review turn.
+      if (matchingInbox) {
+        launchTargetById.set(sid, target)
+      }
     }
   }
 
@@ -1032,13 +1019,37 @@ export function applyWorktreeHierarchy(
         : undefined)
 
     const outReplyToIsBot = outReply ? resolvedBotById.has(bareSessionId(outReply.to.id)) : false
-    const workerPreamble = prompt ? isOrcaWorkerPreamble(prompt) : false
+    const taskId = prompt?.match(/^You are working inside Orca, a multi-agent IDE\.\s*Your task ID is:\s*(task_[a-z0-9_-]+)/i)?.[1]
+    const workerRequestVerified = inboxMessages.some((message) =>
+      DELEGATION_REQUEST_TYPES.has((message.type || '').toLowerCase()) &&
+      bareSessionId(resolveHandle(message.to_handle)?.id) === sid &&
+      Boolean(resolveHandle(message.from_handle) ?? sessionFromPaneKey(message.sender_pane_key)) &&
+      Boolean(message.body && normalizeWhitespace(message.body) === normalizeWhitespace(prompt || ''))
+    )
+    // Task identity cannot distinguish the original launch from a human quoting that launch later.
+    const workerPreamble = Boolean(taskId && workerTasksBySession.get(sid)?.has(taskId) && workerRequestVerified)
+    const delegationEvidence = hasLiveParent ? 'parent' as const : isSupervisedWorker ? 'worker' as const :
+      (parsed || inDeleg || outReply || launchTarget) ? 'inbox' as const : undefined
+    const promptDelegationVerified = Boolean(parsed || workerPreamble || launchTarget)
 
     return {
       ...s,
       paneKey,
       activeChildCount: directChildren + delegatedDescendants + unreadPending,
       hasLiveParent,
+      delegationEvidence,
+      promptDelegationVerified,
+      promptMailType: undefined,
+      promptMailFromSessionId: undefined,
+      promptMailFromRunId: undefined,
+      isDispatchedWorkerPrompt: undefined,
+      isAgentLaunchedDelegation: undefined,
+      isSupervisedWorker: undefined,
+      lastOutgoingAgentReplyAt: undefined,
+      lastOutgoingAgentReplyToIsBot: undefined,
+      lastIncomingDelegationAt: undefined,
+      delegatedReviewerName: undefined,
+      delegatedLaunchTargetSessionId: undefined,
       ...(isSupervisedWorker ? { isSupervisedWorker: true } : {}),
       ...(launchTarget
         ? { isAgentLaunchedDelegation: true, delegatedLaunchTargetSessionId: launchTarget.id }
@@ -1061,8 +1072,59 @@ export function applyWorktreeHierarchy(
 const LAUNCH_PROBE_RECENT_WINDOW_MS = 15 * 60 * 1000
 const MAX_LAUNCH_PROBES_PER_POLL = 4
 
-export function createOrcaCliAdapter(): OrcaCliAdapter {
+export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCliAdapter {
+  let warnings: string[] = []
+  let lastSessions: LiveSession[] = []
+  let catalogComplete = false
   const launchPromptCache = new Map<string, { promptKey: string; parsed: ParsedDelegatedLaunchPrompt | null }>()
+
+  const warn = (message: string): void => {
+    if (!warnings.includes(message)) warnings.push(message)
+  }
+  const hasItems = (value: unknown): boolean => Boolean(value &&
+    (Array.isArray(value) ? value.length : typeof value === 'object' ? Object.keys(value).length : true))
+  const checkPartialHosts = (result: Record<string, unknown>, label: string): void => {
+    if (hasItems(result.partialHostErrors) || hasItems(result.hostErrors)) warn(`${label}：部分主机数据不可用，归属判断可能不完整`)
+  }
+
+  async function readPaged(command: string[], key: string, label: string): Promise<unknown[]> {
+    const rows: unknown[] = []
+    const seenCursors = new Set<string>()
+    let cursor: string | undefined
+    for (let pageNumber = 0; pageNumber < 20; pageNumber += 1) {
+      const response = await run([...command, '--limit', '100', '--full', '--json', ...(cursor ? ['--cursor', cursor] : [])])
+      if (!response.ok) {
+        warn(`${label}读取失败：${response.error || '未知错误'}；已保留可用会话，未确认的归属不会自动隐藏`)
+        break
+      }
+      const result = (response.result || {}) as Record<string, unknown>
+      if (!Array.isArray(result[key])) {
+        warn(`${label}返回格式不完整，无法确认全部编排关系`)
+        break
+      }
+      rows.push(...result[key] as unknown[])
+      checkPartialHosts(result, label)
+      const page = (result.page || {}) as { nextCursor?: string | null; hasMore?: boolean }
+      const next = page.nextCursor || (typeof result.nextCursor === 'string' ? result.nextCursor : undefined)
+      if (!next) {
+        if (page.hasMore || result.hasMore || result.truncated) warn(`${label}列表已截断，无法确认全部编排关系`)
+        const hasPageBoundary = Object.prototype.hasOwnProperty.call(page, 'hasMore') ||
+          Object.prototype.hasOwnProperty.call(page, 'nextCursor') || Object.prototype.hasOwnProperty.call(result, 'nextCursor')
+        if (!hasPageBoundary && (result[key] as unknown[]).length >= 100) {
+          warn(`${label}已达到 100 条读取上限，宿主未返回分页边界；编排关系可能不完整`)
+        }
+        return rows
+      }
+      if (seenCursors.has(next)) {
+        warn(`${label}分页游标重复，已停止读取；编排关系可能不完整`)
+        return rows
+      }
+      seenCursors.add(next)
+      cursor = next
+    }
+    if (cursor) warn(`${label}分页未全部读完，编排关系可能不完整`)
+    return rows
+  }
 
   async function tryClickNativeChat(
     title: string,
@@ -1071,14 +1133,14 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
     const clean = title.trim()
     if (!clean) return { ok: false, error: '对话标题为空' }
 
-    const rawQueries =
-      clean.length > 14
-        ? [clean.slice(0, 24), clean.slice(0, 12), clean.slice(0, 8)]
-        : clean.length > 10
-          ? [clean, clean.slice(0, 8)]
-          : [clean, clean]
-    const queries = rawQueries.filter((q, idx) => q.length > 0 && (idx === 0 || q !== rawQueries[idx - 1]))
-    if (queries.length < 2) queries.push(clean)
+    const target = options?.session
+    if (target && !catalogComplete) return { ok: false, error: '会话列表不完整，无法确认标题唯一，请在工作区手动选择' }
+    const sameTitle = lastSessions.filter((s) =>
+      s.kind === 'chat' && s.title.trim() === clean &&
+      (!target || (s.worktreeId && target.worktreeId ? s.worktreeId === target.worktreeId : s.workspace === target.workspace && s.repo === target.repo))
+    )
+    if (sameTitle.length > 1) return { ok: false, error: '存在同名对话，已停止自动点击，请在工作区手动选择' }
+    const queries = [clean, clean]
 
     const initialDelay = Math.max(0, options?.initialDelayMs ?? 0)
     if (initialDelay > 0) await sleep(initialDelay)
@@ -1087,7 +1149,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
     for (let attempt = 0; attempt < queries.length; attempt += 1) {
       if (attempt > 0) await sleep(attempt === 1 ? 240 : 320)
       const query = queries[attempt]
-      const snap = await runOrcaJson(
+      const snap = await run(
         [
           'computer',
           'get-app-state',
@@ -1104,7 +1166,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         return { ok: false, error: snap.error || '无法读取 Orca 窗口元素' }
       }
       const treeText = (snap.result as { snapshot?: { treeText?: string } } | null)?.snapshot?.treeText || ''
-      const hits = findChatElementsInTree(treeText, clean)
+      const hits = findChatElementsInTree(treeText, clean, lastSessions.map((s) => s.title))
       if (hits.length === 0) continue
 
       let retryOnNextAttempt = false
@@ -1119,11 +1181,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
           '--no-screenshot',
           '--json'
         ]
-        let clicked = await runOrcaJson(clickArgs, 8000, tmpdir())
-        if (!clicked.ok && shouldRetryClickWithRestoreWindow(clicked.error)) {
-          // Explicit user click on 「去查看」 inside Orca: retry once with `--restore-window` when long title ends in `…`.
-          clicked = await runOrcaJson([...clickArgs, '--restore-window'], 8000, tmpdir())
-        }
+        const clicked = await run(clickArgs, 8000, tmpdir())
         if (clicked.ok) {
           return { ok: true, via: hit.via }
         }
@@ -1144,7 +1202,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
     sessionId: string,
     psPrompt: string
   ): Promise<{ ok: boolean; parsed: ParsedDelegatedLaunchPrompt | null }> {
-    const res = await runOrcaJson(
+    const res = await run(
       ['agent', 'read', '--json', '--id', formatSessionRef(sessionId), '--limit', '100'],
       5000,
       tmpdir()
@@ -1164,25 +1222,57 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
   }
 
   return {
+    getWarnings(): string[] { return [...warnings] },
+
+    async focusChatSession(session: LiveSession): Promise<{ ok: boolean; error?: string }> {
+      if (session.kind !== 'chat') return { ok: false, error: '该会话不是原生聊天' }
+      if (session.botName) return this.focusBotChat(session.botName, session.id)
+      if (!session.worktreeId) return { ok: false, error: '缺少目标工作区编号，请手动打开对话' }
+      const selector = /^(?:folder:|id:|identity:|name:|path:)/.test(session.worktreeId)
+        ? session.worktreeId : `id:${session.worktreeId}`
+      const activated = await run(['worktree', 'activate', '--worktree', selector, '--json'])
+      if (!activated.ok) return { ok: false, error: activated.error || '无法切换目标工作区' }
+      const focused = await tryClickNativeChat(session.title, { session, initialDelayMs: 180 })
+      return focused.ok ? { ok: true } : { ok: false, error: `已打开工作区「${session.workspace}」；${focused.error || '请手动选择目标对话'}` }
+    },
+
     async listSessions(): Promise<LiveSession[]> {
-      const [listRes, psRes, inboxResInitial, workersRes, runsRes] = await Promise.all([
-        runOrcaJson(['agent', 'list', '--json']),
-        runOrcaJson(['worktree', 'ps', '--limit', '200', '--json']),
-        runOrcaJson(['orchestration', 'inbox', '--limit', '100', '--full', '--json']),
-        runOrcaJson(['orchestration', 'worker-list', '--limit', '100', '--full', '--json']),
-        runOrcaJson(['orchestration', 'run-list', '--full', '--json'])
+      warnings = []
+      catalogComplete = false
+      const [listRes, psRes, inboxResInitial, workers, runs] = await Promise.all([
+        run(['agent', 'list', '--json']),
+        run(['worktree', 'ps', '--limit', '10000', '--json']),
+        run(['orchestration', 'inbox', '--limit', '1000', '--full', '--json']),
+        readPaged(['orchestration', 'worker-list'], 'workers', '编排工作者'),
+        readPaged(['orchestration', 'run-list'], 'runs', '编排任务')
       ])
       if (!listRes.ok) throw new Error(listRes.error || '读取对话列表失败')
       if (!psRes.ok) throw new Error(psRes.error || '读取后台子任务状态失败')
 
-      // If `--limit 100 --full` fails transiently (e.g. oversized bodies), fall back gracefully to smaller pages.
+      const listResult = (listRes.result || {}) as Record<string, unknown>
+      const psResult = (psRes.result || {}) as Record<string, unknown>
+      if (!Array.isArray(listResult.agents) || !Array.isArray(psResult.worktrees)) {
+        throw new Error('Orca 会话或工作区返回格式不完整，已保留上次状态')
+      }
+      if (listResult.truncated) warn('会话列表已截断：部分工作区未被读取，看板数量与归属可能不完整')
+      if (psResult.truncated) warn('工作区状态列表已截断：子任务关系可能不完整')
+      checkPartialHosts(listResult, '会话列表')
+      checkPartialHosts(psResult, '工作区状态')
+      // Inbox has no pagination API. A full page is only a bounded history window, never proof of completeness.
+      let inboxLimit = 1000
       let inboxRes = inboxResInitial
       if (!inboxRes.ok && !(inboxRes.error || '').includes('Unknown command')) {
-        inboxRes = await runOrcaJson(['orchestration', 'inbox', '--limit', '50', '--full', '--json'])
+        inboxLimit = 100
+        inboxRes = await run(['orchestration', 'inbox', '--limit', String(inboxLimit), '--full', '--json'])
+        warn('编排消息读取已降级为最近 100 条，归属判断可能不完整')
       }
-      if (!inboxRes.ok && !(inboxRes.error || '').includes('Unknown command')) {
-        inboxRes = await runOrcaJson(['orchestration', 'inbox', '--limit', '20', '--full', '--json'])
+      if (!inboxRes.ok) warn(`编排消息读取失败：${inboxRes.error || '未知错误'}；无法确认的会话将保留待审查`)
+      const inboxResult = (inboxRes.result || {}) as Record<string, unknown>
+      if (inboxRes.ok && !Array.isArray(inboxResult.messages)) warn('编排消息返回格式不完整，归属判断可能不完整')
+      if (inboxRes.ok && (inboxResult.truncated || (Array.isArray(inboxResult.messages) && inboxResult.messages.length >= inboxLimit))) {
+        warn(`编排消息已达到 ${inboxLimit} 条读取上限；宿主不提供分页，较旧关系可能缺失`)
       }
+      checkPartialHosts(inboxResult, '编排消息')
 
       const rows = ((listRes.result as { agents?: RawAgentRow[] } | null)?.agents ?? []) as RawAgentRow[]
       const sessions: LiveSession[] = []
@@ -1208,23 +1298,20 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         })
       }
 
+      lastSessions = sessions
+      catalogComplete = !listResult.truncated && !hasItems(listResult.partialHostErrors) && !hasItems(listResult.hostErrors)
+
       // Prune stale cache entries for closed sessions.
       for (const cachedId of launchPromptCache.keys()) {
         if (!liveIds.has(cachedId)) launchPromptCache.delete(cachedId)
       }
 
       const worktrees = ((psRes.result as { worktrees?: RawPsWorktree[] } | null)?.worktrees ?? []) as RawPsWorktree[]
-      const inboxMessages = (
-        inboxRes.ok ? ((inboxRes.result as { messages?: RawInboxMessage[] } | null)?.messages ?? []) : []
-      ) as RawInboxMessage[]
-      const workers = (
-        workersRes.ok ? ((workersRes.result as { workers?: RawWorkerRow[] } | null)?.workers ?? []) : []
-      ) as RawWorkerRow[]
-      const runs = (runsRes.ok ? ((runsRes.result as { runs?: RawRunRow[] } | null)?.runs ?? []) : []) as RawRunRow[]
+      const inboxMessages = (inboxRes.ok && Array.isArray(inboxResult.messages) ? inboxResult.messages : []) as RawInboxMessage[]
 
       // First pass enrichment to identify which active/recent non-Bot chats need a one-time full launch prompt probe.
       const nowMs = Date.now()
-      const initialEnriched = applyWorktreeHierarchy(sessions, worktrees, inboxMessages, nowMs, workers, runs)
+      const initialEnriched = applyWorktreeHierarchy(sessions, worktrees, inboxMessages, nowMs, workers as RawWorkerRow[], runs as RawRunRow[])
       const launchDelegations = new Map<string, ParsedDelegatedLaunchPrompt>()
       const probeQueue: { sid: string; sessionId: string; prompt: string; promptKey: string }[] = []
 
@@ -1266,14 +1353,14 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
       if (launchDelegations.size === 0) {
         return initialEnriched
       }
-      return applyWorktreeHierarchy(sessions, worktrees, inboxMessages, nowMs, workers, runs, launchDelegations)
+      return applyWorktreeHierarchy(sessions, worktrees, inboxMessages, nowMs, workers as RawWorkerRow[], runs as RawRunRow[], launchDelegations)
     },
 
     async focusBotChat(botName: string, sessionId: string): Promise<{ ok: boolean; error?: string }> {
       const bot = botName.trim()
       const bareId = sessionId.replace(/^chat:/, '').replace(/^orca_session_id:/, '').trim()
       if (!bot || !bareId) return { ok: false, error: '缺少 bot 名称或会话编号' }
-      const res = await runOrcaJson(
+      const res = await run(
         ['bot', 'chats', 'open', `--chat=${bareId}`, `--bot=${bot}`, '--focus', '--json'],
         10000,
         tmpdir()
@@ -1296,24 +1383,24 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
     },
 
     async focusSession(session: LiveSession): Promise<{ ok: boolean; message?: string }> {
+      if (session.kind === 'chat') {
+        const focused = await this.focusChatSession!(session)
+        return { ok: focused.ok, ...(focused.error ? { message: focused.error } : {}) }
+      }
       if (session.botName) {
         const res = await this.focusBotChat(session.botName, session.id)
         if (res.ok) return { ok: true }
       }
       if (session.kind === 'terminal' && session.paneKey) {
-        const list = await runOrcaJson(['terminal', 'list', '--json'])
+        const list = await run(['terminal', 'list', '--json'])
         if (list.ok) {
           const terms = ((list.result as { terminals?: RawTerminalRow[] } | null)?.terminals ?? []) as RawTerminalRow[]
           const hit = terms.find((t) => t.tabId && t.leafId && `${t.tabId}:${t.leafId}` === session.paneKey && t.handle)
           if (hit?.handle) {
-            const sw = await runOrcaJson(['terminal', 'switch', '--terminal', hit.handle, '--json'])
+            const sw = await run(['terminal', 'switch', '--terminal', hit.handle, '--json'])
             if (sw.ok) return { ok: true }
           }
         }
-      }
-      if (session.kind === 'chat') {
-        const jumped = await tryClickNativeChat(session.title)
-        if (jumped.ok) return { ok: true }
       }
       if (!session.worktreeId) {
         return { ok: false, message: `请在左侧栏点击工作区「${session.workspace}」中的「${session.title}」` }
@@ -1321,16 +1408,12 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
       const wtSelector = /^(?:folder:|id:|identity:|name:|path:)/.test(session.worktreeId)
         ? session.worktreeId
         : `id:${session.worktreeId}`
-      const act = await runOrcaJson(['worktree', 'activate', '--worktree', wtSelector, '--json'])
+      const act = await run(['worktree', 'activate', '--worktree', wtSelector, '--json'])
       if (!act.ok) {
         return {
           ok: false,
           message: `未能自动切到该标签，请在左侧栏打开「${session.workspace}」中的「${session.title}」`
         }
-      }
-      if (session.kind === 'chat') {
-        const jumped = await tryClickNativeChat(session.title, { initialDelayMs: 180 })
-        if (jumped.ok) return { ok: true }
       }
       return { ok: true, message: `已打开工作区「${session.workspace}」，点击「${session.title}」即可` }
     },
@@ -1341,7 +1424,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
       if (session.kind !== 'chat') {
         return { ok: false, message: '终端类智能体请点击「去查看」后在终端中回复' }
       }
-      const res = await runOrcaJson(
+      const res = await run(
         ['agent', 'send', '--json', '--id', formatSessionRef(session.id), `--text=${body}`],
         20000
       )
@@ -1352,7 +1435,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
     },
 
     async readLatestReply(sessionId: string): Promise<{ ok: boolean; text: string; error?: string }> {
-      const res = await runOrcaJson(['agent', 'read', '--json', '--id', formatSessionRef(sessionId), '--limit', '100'])
+      const res = await run(['agent', 'read', '--json', '--id', formatSessionRef(sessionId), '--limit', '100'])
       if (!res.ok) {
         return { ok: false, text: '', error: res.error || '读取对话记录失败' }
       }

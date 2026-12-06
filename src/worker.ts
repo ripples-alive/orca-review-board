@@ -17,6 +17,7 @@ import {
   isWorkspaceHidden,
   markCardDone,
   markCardWorking,
+  markRetainedCardDone,
   normalizeStore,
   parseHiddenWorkspaces,
   reconcileSessions,
@@ -25,8 +26,16 @@ import {
 } from './state'
 
 const STORE_KEY = 'review-store-v1'
-const POLL_INTERVAL_MS = 15_000
+const DEFAULT_POLL_SECONDS = 30
 const DEBOUNCE_MS = 400
+
+/** Status events stay responsive; polling is only a fallback and backs off while idle. */
+export function backgroundPollDelay(hasWorkingSessions: boolean, intervalSeconds: unknown): number {
+  const seconds = typeof intervalSeconds === 'number' && Number.isFinite(intervalSeconds)
+    ? Math.min(300, Math.max(15, intervalSeconds))
+    : DEFAULT_POLL_SECONDS
+  return Math.max(hasWorkingSessions ? 0 : 120_000, seconds * 1000)
+}
 
 let injectedAdapter: OrcaCliAdapter | null = null
 let activeStop: (() => void) | null = null
@@ -47,9 +56,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   let liveSessions: LiveSession[] = []
   let focusedWorkspace: string | null = null
   let lastError: string | null = null
+  let warnings: string[] = []
   let refreshedAt = 0
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
-  let pollTimer: ReturnType<typeof setInterval> | null = null
+  let pollTimer: ReturnType<typeof setTimeout> | null = null
+  let nextPollDelayMs = DEFAULT_POLL_SECONDS * 1000
   let refreshInFlight = false
   let refreshPending = false
   let disposed = false
@@ -62,7 +73,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return run
   }
 
-  async function readSettings(): Promise<BoardSettingsView & { seedExistingDoneOnFirstRun: boolean }> {
+  async function readSettings(): Promise<BoardSettingsView & { seedExistingDoneOnFirstRun: boolean; pollIntervalSeconds: unknown }> {
     try {
       const all = await orca.settings.get()
       const scope: WorkspaceScopeSetting = all.workspaceScope === 'focused' ? 'focused' : 'all'
@@ -72,6 +83,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         showLastReply: all.showLastReply !== false,
         notifyOnReviewReady: all.notifyOnReviewReady === true,
         seedExistingDoneOnFirstRun: all.seedExistingDoneOnFirstRun !== false,
+        pollIntervalSeconds: all.pollIntervalSeconds,
         hiddenWorkspaces: parseHiddenWorkspaces(all.hiddenWorkspaces)
       }
     } catch {
@@ -81,6 +93,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         showLastReply: true,
         notifyOnReviewReady: false,
         seedExistingDoneOnFirstRun: true,
+        pollIntervalSeconds: DEFAULT_POLL_SECONDS,
         hiddenWorkspaces: []
       }
     }
@@ -151,7 +164,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       },
       counts,
       refreshedAt,
-      error: lastError
+      error: lastError,
+      warnings
     }
   }
 
@@ -168,6 +182,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     let fetchFailed = false
     try {
       liveSessions = await cli.listSessions()
+      warnings = cli.getWarnings?.() ?? []
       lastError = null
     } catch (err) {
       fetchFailed = true
@@ -179,7 +194,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (fetchFailed) {
       // Do not reconcile, mutate storage, or bump refreshedAt when CLI listing fails.
       const snapshot = await buildSnapshot(prevStore)
+      nextPollDelayMs = backgroundPollDelay(true, fullSettings.pollIntervalSeconds)
       if (push) orca.panels.post('board.changed', snapshot)
+      if (!refreshInFlight) scheduleNextPoll()
       return snapshot
     }
 
@@ -188,8 +205,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       now,
       seedExistingDoneOnFirstRun: fullSettings.seedExistingDoneOnFirstRun
     })
-    refreshedAt = now
     await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
+    refreshedAt = now
 
     if (fullSettings.notifyOnReviewReady && newlyInReview.length > 0) {
       const visibleNew = newlyInReview.filter((s) => !isWorkspaceHidden(s.workspace, fullSettings.hiddenWorkspaces))
@@ -215,9 +232,29 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     const snapshot = await buildSnapshot(nextStore)
+    const hasWorkingSessions = liveSessions.some((session) =>
+      session.rawState === 'working' || nextStore.records[session.id]?.bucket === 'working'
+    )
+    nextPollDelayMs = backgroundPollDelay(hasWorkingSessions, fullSettings.pollIntervalSeconds)
     await updateStatusBar(snapshot.counts)
     if (push) orca.panels.post('board.changed', snapshot)
+    if (!refreshInFlight) scheduleNextPoll()
     return snapshot
+  }
+
+  function reportBackgroundError(err: unknown): void {
+    if (disposed) return
+    lastError = err instanceof Error ? err.message : String(err)
+    orca.log(`review board refresh failed: ${lastError}`)
+  }
+
+  function scheduleNextPoll(): void {
+    if (disposed || isTestAdapter) return
+    if (pollTimer) clearTimeout(pollTimer)
+    pollTimer = setTimeout(() => {
+      pollTimer = null
+      enqueueCoalescedRefresh()
+    }, nextPollDelayMs)
   }
 
   function enqueueCoalescedRefresh(): void {
@@ -226,12 +263,16 @@ export default function activate(orca: OrcaWorkerApi): void {
       refreshPending = true
       return
     }
+    if (pollTimer) clearTimeout(pollTimer)
+    pollTimer = null
     refreshInFlight = true
-    void serial(() => refreshInternal(true)).finally(() => {
+    void serial(() => refreshInternal(true)).catch(reportBackgroundError).finally(() => {
       refreshInFlight = false
       if (refreshPending && !disposed) {
         refreshPending = false
         enqueueCoalescedRefresh()
+      } else {
+        scheduleNextPoll()
       }
     })
   }
@@ -262,11 +303,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     serial(async () => {
       if (refreshedAt === 0) await refreshInternal(false)
       const session = liveSessions.find((s) => s.id === id)
-      if (!session) return { ok: false, message: '该对话已关闭或不存在' }
+      const store = await loadStore()
+      if (!session) {
+        const record = store.records[id]
+        if (!record || record.bucket === 'done') return { ok: false, message: '没有可归档的待审记录' }
+        const nextStore = markRetainedCardDone(store, id, Date.now())
+        await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
+        const snapshot = await publish(nextStore)
+        return { ok: true, message: '已归档保留的待审记录', snapshot }
+      }
       if (session.rawState === 'blocked' || session.rawState === 'waiting') {
         return { ok: false, message: '该对话正在等你拍板处理，请先点「去查看」回复或放行' }
       }
-      const nextStore = markCardDone(await loadStore(), session, Date.now())
+      const nextStore = markCardDone(store, session, Date.now())
       await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
       const snapshot = await publish(nextStore)
       return { ok: true, message: '已确认完成', snapshot }
@@ -302,15 +351,21 @@ export default function activate(orca: OrcaWorkerApi): void {
       const focused = await cli.focusSession(session)
       if (focused.ok) return focused
     }
+    if (session.kind === 'chat' && cli.focusChatSession) {
+      // The adapter owns the workspace-scoped safety checks; never retry an ambiguous title unscoped.
+      const focused = await cli.focusChatSession(session)
+      return focused.ok
+        ? { ok: true }
+        : { ok: false, message: focused.error || '无法确定目标对话，请在原工作区中手动选择' }
+    }
     let openedWorkspace = false
     try {
       const listed = await orca.host.call('workspace.list')
-      const target =
-        listed.workspaces.find((w) => w.id === session.worktreeId || w.id === `folder:${session.worktreeId}`) ??
-        listed.workspaces.find(
-          (w) => w.name === session.workspace && Boolean(session.repo) && w.project === session.repo
-        ) ??
-        listed.workspaces.find((w) => w.name === session.workspace)
+      const exact = listed.workspaces.find((w) => w.id === session.worktreeId || w.id === `folder:${session.worktreeId}`)
+      const candidates = listed.workspaces.filter(
+        (w) => w.name === session.workspace && Boolean(session.repo) && w.project === session.repo
+      )
+      const target = exact ?? (candidates.length === 1 ? candidates[0] : undefined)
       if (target) {
         await orca.host.call('workspace.open', { workspaceId: target.id })
         openedWorkspace = true
@@ -319,22 +374,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       orca.log(`workspace.open failed: ${(err as Error).message}`)
     }
 
-    if (session.kind === 'chat') {
-      const candidateTitles = [session.title, session.activityTitle].filter(
-        (t, i, arr): t is string => Boolean(t && t.trim()) && arr.indexOf(t) === i
-      )
-      for (let i = 0; i < candidateTitles.length; i += 1) {
-        const candidate = candidateTitles[i]
-        // Give Orca's renderer a brief settle delay after switching workspaces so the new tab bar mounts before snapshot.
-        const tabFocus = await cli.focusNativeChatTab(
-          candidate,
-          openedWorkspace && i === 0 ? { initialDelayMs: 180 } : undefined
-        )
-        if (tabFocus.ok) {
-          return { ok: true }
-        }
-        orca.log(`focusNativeChatTab fallback (${candidate}): ${tabFocus.error || 'not found'}`)
-      }
+    // Only use the conservative exact-title fallback after confirming the workspace.
+    if (session.kind === 'chat' && openedWorkspace) {
+      const tabFocus = await cli.focusNativeChatTab(session.title, { initialDelayMs: 180, session })
+      if (tabFocus.ok) return { ok: true }
+      orca.log(`focusNativeChatTab fallback (${session.title}): ${tabFocus.error || 'not found'}`)
     }
 
     if (openedWorkspace) {
@@ -373,11 +417,17 @@ export default function activate(orca: OrcaWorkerApi): void {
       )
       await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
       const snapshot = await publish(nextStore)
+      nextPollDelayMs = backgroundPollDelay(true, (await readSettings()).pollIntervalSeconds)
+      scheduleNextPoll()
       return { ok: true, message: sent.message, snapshot }
     })
   )
 
   orca.panels.handle('card.detail', async ({ id }) => {
+    if (refreshedAt === 0) await serial(() => refreshInternal(false))
+    if (!liveSessions.some((s) => s.id === id)) {
+      return { ok: false, text: '', error: '会话暂不可用，待审记录已保留。恢复会话后可查看正文。' }
+    }
     return cli.readLatestReply(id)
   })
 
@@ -394,26 +444,24 @@ export default function activate(orca: OrcaWorkerApi): void {
     focusedWorkspace = ev.context?.displayName || null
     // Publish immediately so "跟随当前工作区" updates without waiting for CLI refresh.
     if (refreshedAt > 0) {
-      void serial(async () => publish(await loadStore()))
+      void serial(async () => publish(await loadStore())).catch(reportBackgroundError)
     }
     scheduleRefresh()
   })
 
   const subSettings = orca.settings.onDidChange(() => {
-    void serial(async () => publish(await loadStore()))
+    void serial(async () => publish(await loadStore())).catch(reportBackgroundError)
+    scheduleRefresh()
   })
 
   if (!isTestAdapter) {
     enqueueCoalescedRefresh()
-    pollTimer = setInterval(() => {
-      enqueueCoalescedRefresh()
-    }, POLL_INTERVAL_MS)
   }
 
   activeStop = () => {
     disposed = true
     if (debounceTimer) clearTimeout(debounceTimer)
-    if (pollTimer) clearInterval(pollTimer)
+    if (pollTimer) clearTimeout(pollTimer)
     subAgent.dispose()
     subWs.dispose()
     subSettings.dispose()

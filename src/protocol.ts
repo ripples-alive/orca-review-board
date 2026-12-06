@@ -37,7 +37,11 @@ export interface LiveSession {
   isDispatchedWorkerPrompt?: boolean
   /** True when this session is registered as a supervised worker in `orca orchestration worker-list`. */
   isSupervisedWorker?: boolean
-  /** True when this session's current turn prompt contains an explicit agent-delegated launch callback/handoff directive. */
+  /** Independent runtime evidence for delegation; prompt text alone is not evidence. */
+  delegationEvidence?: 'parent' | 'worker' | 'inbox'
+  /** Whether current prompt-derived delegation metadata was corroborated by runtime evidence. */
+  promptDelegationVerified?: boolean
+  /** True when an agent-delegated launch callback/handoff is corroborated by runtime evidence. */
   isAgentLaunchedDelegation?: boolean
   /** Target reviewer session id resolved from an agent-launched delegation prompt, if any. */
   delegatedLaunchTargetSessionId?: string
@@ -60,6 +64,10 @@ export interface ReviewCard {
   needsDecision: boolean
   activeChildCount: number
   waitingForChildren: boolean
+  /** Missing from the latest successful live session listing; retained until explicitly handled. */
+  unavailable?: boolean
+  /** Child work ended, but no changed assistant reply confirmed that a final summary arrived. */
+  needsSummary?: boolean
   delegatedReviewerName?: string
   worktreeId: string
   workspace: string
@@ -99,6 +107,8 @@ export interface BoardSnapshot {
   }
   refreshedAt: number
   error: string | null
+  /** Non-fatal metadata failures that make ownership/status inference incomplete. */
+  warnings?: string[]
 }
 
 export interface ActionResult {
