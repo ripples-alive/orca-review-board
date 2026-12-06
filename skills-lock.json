@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "skills": {
+    "write-notes-like-deepseek": {
+      "source": "ripples-alive/write-notes-like-deepseek",
+      "sourceType": "github",
+      "skillPath": "skills/write-notes-like-deepseek/SKILL.md",
+      "computedHash": "bed26c4524e74e4a87d6c98145fb905979113ef3ed2b01d98a9bba7d1bd5c796"
+    }
+  }
+}

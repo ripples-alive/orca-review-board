@@ -1,0 +1,60 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Check changed lines
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ "$BASE" =~ ^0*$ ]]; then
+            BASE=$(git hash-object -t tree /dev/null)
+          fi
+          git diff --check "$BASE" HEAD
+      - run: npm test
+      - name: Type-check against the pinned Orca SDK
+        run: |
+          sdk=$(node -p 'const {repository, commit} = require("./scripts/orca-test-sdk.lock.json"); `https://raw.githubusercontent.com/${repository}/${commit}/resources/plugins`')
+          # Match the layout written by orca plugin types.
+          cd .orca
+          mkdir -p types/orca
+          for part in orca orca-components orca-components-layout orca-components-data; do
+            curl -fsSL "$sdk/declarative/$part.d.ts" >> types/orca/index.d.ts
+            printf '\n' >> types/orca/index.d.ts
+          done
+          for part in orca-host orca-frame orca-worker orca-services orca-testing; do
+            mkdir -p "types/$part"
+            curl -fsSL "$sdk/types/$part.d.ts" -o "types/$part/index.d.ts"
+          done
+          cat > types/tsconfig.json <<'JSON'
+          {
+            "compilerOptions": {
+              "strict": true,
+              "target": "ES2022",
+              "module": "ESNext",
+              "moduleResolution": "Bundler",
+              "allowImportingTsExtensions": true,
+              "isolatedModules": true,
+              "jsx": "react-jsx",
+              "jsxImportSource": "orca",
+              "lib": ["ES2022", "DOM"],
+              "preserveSymlinks": true,
+              "typeRoots": ["."],
+              "types": ["orca", "orca-host", "orca-frame", "orca-worker", "orca-services", "orca-testing"]
+            }
+          }
+          JSON
+          cd ..
+          npm exec --yes --package=typescript@5.9.3 -- npx tsc --noEmit -p .
