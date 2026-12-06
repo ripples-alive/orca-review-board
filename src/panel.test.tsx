@@ -144,62 +144,120 @@ test('filters cards by workspace selection and shows Completed only when enabled
 
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.warnings, [])
-})
-
-test('unavailable review cards keep their identity and expose only explicit record archiving', async () => {
-  const sample = sampleSnapshot()
-  const snap: BoardSnapshot = {
-    ...sample,
-    cards: [{ ...sample.cards[0], unavailable: true }],
-    counts: { review: 1, working: 0, done: 0 }
-  }
-  let archived = ''
-  panel = await mount(panelModule, { host: mockHost({ requests: {
-    'board.get': () => snap,
-    'card.complete': (input: unknown) => {
-      archived = (input as { id: string }).id
-      return { ok: true, snapshot: { ...snap, cards: [], counts: { review: 0, working: 0, done: 0 } } }
-    }
-  } }) })
-  assert.ok(panel.find({ text: /首页导航改版/ }))
-  assert.ok(panel.find({ text: /会话暂不可用/ }))
-  assert.equal(panel.find({ role: 'button', text: /^回复$/ }), null)
-  assert.equal(panel.find({ role: 'button', text: /^看全文$/ }), null)
-  assert.equal(panel.find({ role: 'button', text: /^去查看$/ }), null)
-  await panel.press({ role: 'button', text: /^归档记录$/ })
-  assert.equal(archived, 'c-review')
-  assert.equal(panel.find({ text: /首页导航改版/ }), null)
-  assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.refusals, [])
 })
 
-test('missing final synthesis and partial metadata are clearly distinguished from a completed reply', async () => {
-  const sample = sampleSnapshot()
-  const snap: BoardSnapshot = {
-    ...sample,
-    cards: [{ ...sample.cards[0], needsSummary: true }],
-    warnings: ['编排历史读取不完整'],
-    counts: { review: 1, working: 0, done: 0 }
+test('one optimistic card highlights before the RPC resolves, then failure returns the last confirmed focus', async () => {
+  const base = sampleSnapshot()
+  let finish: ((result: import('./protocol').OpenCardResult) => void) | undefined
+  let received: ((id: string) => void) | undefined
+  const sent = new Promise<string>((resolve) => { received = resolve })
+  const focus = {
+    focusRevision: 1, workspaceKey: 'wt-2', focusedWorktreeId: 'wt-2',
+    focusedWorkspace: '后端接口服务', focusedSessionId: 'c-working', activeCardId: 'c-working'
   }
-  panel = await mount(panelModule, { host: mockHost({ requests: { 'board.get': () => snap } }) })
-  assert.ok(panel.find({ text: /^待确认收尾$/ }))
-  assert.ok(panel.find({ text: /尚未检测到主控的新总结/ }))
-  assert.equal(panel.find({ text: /编排历史读取不完整/ }), null)
-  await panel.press({ role: 'button', label: '查看同步提示' })
-  assert.ok(panel.find({ text: /编排历史读取不完整/ }))
-  await panel.press({ role: 'button', label: '收起同步提示' })
-  assert.equal(panel.find({ text: /编排历史读取不完整/ }), null)
-  assert.deepEqual(panel.errors, [])
-  assert.deepEqual(panel.warnings, [])
+  const snap = { ...base, revision: 1, focus }
+  const host = mockHost({
+    requests: {
+      'board.get': () => snap,
+      'card.open': ({ requestId }) => {
+        received?.(requestId)
+        return new Promise((resolve) => { finish = resolve })
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  const view = panel
+  const active = () => view.findAll({ type: 'Badge', text: '正在查看' })
+  assert.equal(active().length, 1)
+  assert.ok(view.find({ type: 'Box', text: /自动化部署流水线重构 正在查看/ }))
+  const reviewOpen = view.findAll({ type: 'Button', text: '去查看' })[0]
+  const click = view.press(reviewOpen)
+  const request = await sent
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.equal(active().length, 1)
+    assert.ok(view.find({ type: 'Box', text: /首页导航改版 正在查看/ }))
+  } finally {
+    finish?.({ kind: 'unverified', ok: false, requestId: request, focus, message: '目标标签存在同名对话' })
+    await click
+  }
+  assert.equal(active().length, 1)
+  assert.ok(view.find({ type: 'Box', text: /自动化部署流水线重构 正在查看/ }))
+  assert.ok(view.find({ type: 'Callout', text: /目标标签存在同名对话/ }))
+  await view.post('board.changed', { ...snap, revision: 2, focus: { ...focus, focusRevision: 2,
+    activeCardId: null, focusedSessionId: null, workspaceKey: 'different' } })
+  assert.equal(active().length, 0)
+  await view.post('board.changed', snap)
+  assert.equal(active().length, 0)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
 })
 
-test('ambiguous conversation navigation explains the refusal in the panel', async () => {
-  panel = await mount(panelModule, { host: mockHost({ requests: {
-    'board.get': () => sampleSnapshot(),
-    'card.open': () => ({ ok: false, message: '存在同名对话，请手动选择' })
-  } }) })
-  await panel.press({ role: 'button', text: /^去查看$/ })
-  assert.ok(panel.find({ text: /存在同名对话，请手动选择/ }))
+test('blocked children are folded by default, expand in priority order and navigate as children', async () => {
+  const snap = sampleSnapshot()
+  const root = snap.cards[0]
+  const common = { workspace: root.workspace, agent: 'codex', updatedAt: 1796400000000, children: [] }
+  root.children = [
+    { ...common, id: 'normal', title: '采集工作数据', rawState: 'working', needsDecision: false },
+    { ...common, id: 'blocked', title: '确认脚本权限', rawState: 'blocked', needsDecision: true }
+  ]
+  root.blockedChildCount = 1
+  const host = mockHost({
+    requests: {
+      'board.get': () => ({ ...snap, warnings: ['部分主机未同步'] }),
+      'card.open': ({ id, requestId }) => {
+        assert.equal(id, 'blocked')
+        return { kind: 'focused', ok: true, requestId, focus: {
+          focusRevision: 1, workspaceKey: root.worktreeId, focusedWorktreeId: root.worktreeId,
+          focusedWorkspace: root.workspace, focusedSessionId: id, activeCardId: root.id
+        } }
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  assert.equal(panel.find({ text: '确认脚本权限' }), null)
+  assert.equal(panel.find({ type: 'Callout', text: '部分主机未同步' }), null)
+  await panel.press({ label: '同步提示' })
+  assert.ok(panel.find({ type: 'Callout', text: '部分主机未同步' }))
+  await panel.press({ role: 'button', text: '查看阻塞' })
+  const title = panel.find({ type: 'Text', text: '确认脚本权限' })
+  const next = panel.find({ type: 'Text', text: '采集工作数据' })
+  assert.ok(title && next && title.path < next.path)
+  await panel.press({ role: 'button', text: '去处理' })
+  assert.equal(panel.findAll({ type: 'Badge', text: '正在查看' }).length, 1)
+  assert.ok(panel.find({ type: 'Box', text: /确认脚本权限 正在查看/ }))
   assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+  assert.deepEqual(panel.refusals, [])
+})
+
+test('a rejected reply keeps its draft and a successful retry moves the card to working', async () => {
+  const snap = sampleSnapshot()
+  let attempt = 0
+  const host = mockHost({
+    requests: {
+      'board.get': () => snap,
+      'card.reply': ({ id, text }) => {
+        assert.equal(text, '请补充结果')
+        if (++attempt === 1) return { ok: false, message: '发送失败，请重试' }
+        return { ok: true, snapshot: {
+          ...snap, counts: { review: 0, working: 2, done: 1 },
+          cards: snap.cards.map((card) => card.id === id ? { ...card, bucket: 'working', rawState: 'working' } : card)
+        } }
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  await panel.press({ role: 'button', text: '回复' })
+  await panel.type({ label: '快捷回复' }, '请补充结果', { submit: true })
+  assert.equal(panel.valueOf({ label: '快捷回复' }), '请补充结果')
+  assert.ok(panel.find({ type: 'Callout', text: /发送失败/ }))
+  await panel.press({ role: 'button', text: '发送' })
+  assert.equal(panel.find({ label: '快捷回复' }), null)
+  assert.ok(panel.find({ type: 'Callout', text: /已发送回复/ }))
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
   assert.deepEqual(panel.refusals, [])
 })

@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "review-board",
   "name": "对话审查看板",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "把助手已回复的对话留在「待我审查」中间态，直到你回复或手动确认完成；支持按工作区筛选、快捷回复与底栏提醒，已完成模块默认隐藏。",
   "license": "MIT",
   "repository": "https://github.com/ripples-alive/orca-review-board",
@@ -83,40 +83,31 @@
       {
         "key": "showLastReply",
         "title": "显示助手最后回复摘要",
-        "description": "显示最后回复的文本预览；展开最多显示 4000 字符，更长内容请返回原会话。",
+        "description": "在「待我审查」卡片中直接展示助手最后一条回复的前几行，方便快速审查。",
         "type": "boolean",
         "default": true
       },
       {
         "key": "notifyOnReviewReady",
         "title": "进入待审查时桌面提醒",
-        "description": "进入待审时发送本插件的桌面通知；不关闭或替代 Orca 原生通知。默认关闭。",
+        "description": "当有对话回复完毕并自动进入「待我审查」时，弹出系统桌面通知。",
         "type": "boolean",
         "default": false
       },
       {
         "key": "seedExistingDoneOnFirstRun",
         "title": "首次启用时将历史静默对话归为已完成",
-        "description": "仅首次建立看板时将已有静默会话归为已完成；之后首次发现的会话仍进入待审，不再按历史时间自动归档。",
+        "description": "避免首次打开看板时被大量历史旧对话刷屏；之后只要这些对话有新回复，仍会自动进入「待我审查」。",
         "type": "boolean",
         "default": true
       },
       {
         "key": "hiddenWorkspaces",
-        "title": "隐藏的工作区名称",
-        "description": "仅隐藏这些工作区的卡片和插件通知，后台仍会读取全局会话与编排信息；这不是数据隔离。多个名称用英文逗号或中文逗号隔开。",
+        "title": "忽略的工作区名称",
+        "description": "不想在审查看板里跟踪的工作区名称，多个名称用英文逗号或中文逗号隔开（例如：归档项目, 临时草稿）。",
         "type": "string",
         "default": "",
         "placeholder": "例如：归档项目, 临时草稿"
-      },
-      {
-        "key": "pollIntervalSeconds",
-        "title": "后台刷新间隔（秒）",
-        "description": "状态事件仍会及时刷新。此设置控制有任务运行时的兜底刷新；空闲时至少间隔 120 秒，以减少后台进程开销。",
-        "type": "integer",
-        "default": 30,
-        "minimum": 15,
-        "maximum": 300
       }
     ]
   },

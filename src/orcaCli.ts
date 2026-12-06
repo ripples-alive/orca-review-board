@@ -1,35 +1,46 @@
-// Local Orca CLI adapter for reading live sessions across all workspaces,
-// switching directly into a specific native chat tab or terminal, reading full last reply, and sending quick replies.
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import type { LiveSession, RawAgentState } from './protocol'
 
-export interface FocusNativeChatOptions {
-  initialDelayMs?: number
-  session?: LiveSession
+import { hashText } from './state'
+import { sessionKey, type Availability, type Coverage, type ParentEdge, type Source } from './graph'
+
+export interface SessionCatalog {
+  sessions: LiveSession[]
+  edges: ParentEdge[]
+  coverage: ReadonlyMap<string, ReadonlyMap<Source, Coverage>>
+  released: ReadonlyMap<string, string>
+  activeWorktreeId: string | null
+  warnings: string[]
+  canCheckClosure(session: LiveSession): boolean
 }
 
-export type SessionLocation = 'located' | 'closed' | 'unknown'
+export interface PriorSession {
+  session: LiveSession
+  edge?: ParentEdge
+  humanReplyAt?: number | null
+}
 
 export interface OrcaCliAdapter {
-  listSessions(): Promise<LiveSession[]>
-  hasCompleteSessionList(): boolean
-  getSessionLocation(sessionId: string): Promise<SessionLocation>
-  getWarnings?(): string[]
-  focusChatSession?(session: LiveSession): Promise<{ ok: boolean; error?: string }>
-  focusSession(session: LiveSession): Promise<{ ok: boolean; message?: string }>
-  focusBotChat(botName: string, sessionId: string): Promise<{ ok: boolean; error?: string }>
-  focusNativeChatTab(
-    title: string,
-    options?: FocusNativeChatOptions
-  ): Promise<{ ok: boolean; via?: 'tab' | 'sidebar'; error?: string }>
+  scan(previous?: readonly PriorSession[]): Promise<SessionCatalog>
+  getSessionLocation(session: LiveSession): Promise<'located' | 'closed' | 'unknown'>
+  focusSession(session: LiveSession, current: () => boolean): Promise<{ ok: boolean; message?: string }>
+  focusBotChat(session: LiveSession, current: () => boolean): Promise<{ ok: boolean; message?: string }>
+  selectNativeChat(session: LiveSession, current: () => boolean): Promise<boolean>
   sendReply(session: LiveSession, text: string): Promise<{ ok: boolean; message?: string }>
-  readLatestReply(sessionId: string): Promise<{ ok: boolean; text: string; error?: string }>
+  readLatestReply(session: LiveSession): Promise<{ ok: boolean; text: string; error?: string }>
 }
 
 const ORCA_BUNDLE_ID = 'com.stablyai.orca'
+const JUMP_BUTTON = /^\s*(\d+) button (?:搜索 bots、工作区和浏览器标签页|搜索工作树和浏览器标签页|Search bots, workspaces, and browser tabs|Search worktrees and browser tabs)\s*$/m
+const JUMP_INPUT = /\bcombo box \(expanded, settable\) (?:跳转到|Jump to)(?:\.\.\.|…)/
+
+function computerSnapshot(result: unknown): { tree: string; windowId?: number } {
+  const snapshot = (result as { snapshot?: { treeText?: string; window?: { id?: number } } } | undefined)?.snapshot
+  return { tree: snapshot?.treeText || '', windowId: snapshot?.window?.id }
+}
 
 function resolveOrcaExecutable(): string {
   const fromEnv = process.env.ORCA_CLI_COMMAND
@@ -109,7 +120,7 @@ function runOrcaJson(
 
 function normalizeState(raw: unknown): RawAgentState {
   if (raw === 'working' || raw === 'blocked' || raw === 'waiting' || raw === 'done') return raw
-  return 'done'
+  return 'unknown'
 }
 
 export function bareSessionId(id: string | null | undefined): string {
@@ -121,7 +132,7 @@ export function bareSessionId(id: string | null | undefined): string {
 }
 
 export function formatSessionRef(sessionId: string): string {
-  const bare = sessionId.replace(/^chat:/i, '').replace(/^orca_session_id:/i, '').trim()
+  const bare = bareSessionId(sessionId)
   return `orca_session_id:${bare}`
 }
 
@@ -129,16 +140,6 @@ export function formatSessionRef(sessionId: string): string {
 export function extractSessionIdFromPaneKey(paneKey: string | null | undefined): string {
   const m = (paneKey || '').trim().match(/^structured-agent-session-([a-f0-9-]+)(?::|$)/i)
   return m ? m[1].toLowerCase() : ''
-}
-
-/** Detects `orca computer click` refusing a chat tab/row whose long title ends with an ellipsis (`…`). */
-export function shouldRetryClickWithRestoreWindow(error: string | null | undefined): boolean {
-  return Boolean(error && /(?:ellipsis|--restore-window)/i.test(error))
-}
-
-/** Detects transient/unclickable AX element errors where another candidate or subsequent retry should be attempted. */
-export function shouldFallbackToNextClickCandidate(error: string | null | undefined): boolean {
-  return Boolean(error && /(?:no clickable frame|not clickable|offscreen|zero[- ]size|stale element)/i.test(error))
 }
 
 /**
@@ -167,6 +168,7 @@ export function findChatElementsInTree(
     const tab = line.match(/^\s*(\d+)\s+sortable\s+(.+)$/)
     if (!tab) continue
     const label = tab[2].trim()
+    if (!/(?:关闭选项卡|Close tab|主聊天|Home Chat)/i.test(label)) continue
     const titleMatches = catalog.filter((candidate) => matches(label, candidate))
     if (titleMatches.length === 1 && titleMatches[0] === cleanTitle) tabs.push(Number(tab[1]))
   }
@@ -185,188 +187,40 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-type RawAgentRow = {
-  orcaSessionId?: string
-  kind?: string
-  agent?: string
-  state?: string
-  worktreeId?: string
-  workspace?: string
-  repo?: string
-  paneKey?: string
-  title?: string | null
-  lastAssistantMessage?: string | null
-  updatedAt?: number | null
+type RawInboxMessage = {
+  id: string
+  type: string
+  from_handle: string
+  to_handle: string
+  sender_pane_key: string
+  run_id: string
+  delivered_at: string
+  body: string
+  subject: string
+  payload: string
 }
 
-type RawTerminalRow = {
-  handle?: string
-  tabId?: string
-  leafId?: string
-  worktreeId?: string
-  connected?: boolean
-  ptyId?: string | null
-}
-
-type RawPsChild = {
-  state?: string
-  membership?: string
-}
-
-type RawPsAgent = {
-  orcaSessionId?: string
-  paneKey?: string
-  parentPaneKey?: string | null
-  state?: string
-  prompt?: string | null
-  stateStartedAt?: number | null
-  children?: RawPsChild[]
-  activity?: { title?: string | null } | null
-}
-
-type RawPsWorktree = {
-  repo?: string | null
-  bot?: string | null
-  displayName?: string | null
-  agents?: RawPsAgent[]
-}
-
-export type RawInboxMessage = {
-  id?: string
-  type?: string
-  from_handle?: string | null
-  to_handle?: string | null
-  thread_id?: string | null
-  sender_pane_key?: string | null
-  read?: number | boolean | null
-  created_at?: string | null
-  body?: string | null
-  subject?: string | null
-  payload?: string | null
-}
-
-export type RawWorkerRow = {
-  dispatchId?: string | null
-  taskId?: string | null
-  runId?: string | null
-  workerState?: string | null
-  state?: string | null
-  dispatchStatus?: string | null
-  agentTerminalHandle?: string | null
-  terminal?: string | null
-  resource?: {
-    terminalHandle?: string | null
-    endpointIncarnation?: string | null
-    originDispatchId?: string | null
-    ownerDispatchId?: string | null
-    priorOwnerDispatchIds?: string[] | null
-  } | null
-}
-
-export type RawRunRow = {
-  id?: string | null
-  objective?: string | null
-  coordinator_handle?: string | null
-}
-
-export interface ParsedInterAgentPrompt {
+interface InterAgentPrompt {
   mailType: string
-  fromSessionId?: string
-  fromBotName?: string
-  fromRunId?: string
-  fromStructWorkerHandle?: string
-  fromDispatchHandle?: string
   fromHandleRaw: string
-  body?: string
+  body: string
   replyMessageId?: string
 }
 
-export interface ParsedDelegatedLaunchPrompt {
-  targetHandle?: string
-  replyMessageId?: string
-}
-
-/**
- * Parses Orca's native inter-agent mail delivery envelope in `worktree ps` prompt text, e.g.:
- * - `──── From: ORCA_SESSION_ID:5A3B... (orca_session_id:5a3b...) (status) ──── ...`
- * - `──── From: STRUCTWORKER_DE85... (structworker_de85...) (worker_done) ──── ...`
- * - `──── From: RUN:RUN_B2F79DB7D5D4 (run:run_b2f79db7d5d4) (status) ──── ...`
- */
-export function parseInterAgentPrompt(prompt: string): ParsedInterAgentPrompt | null {
-  const text = (prompt || '').trimStart()
-  const m = text.match(/^─{2,}\s*From:\s*(.+?)\s*\(([a-zA-Z0-9_-]+)\)\s*─{2,}/)
-  if (!m) return null
-  const fromPart = m[1].trim()
-  const mailType = m[2].trim().toLowerCase()
-  const sidMatch = fromPart.match(/orca_session_id:([a-f0-9-]+)/i)
-  const botMatch = fromPart.match(/bot:([^)\r\n]+)/i)
-  const runMatch = fromPart.match(/run:(run_[a-z0-9_-]+)/i)
-  const swMatch = fromPart.match(/(structworker_[a-f0-9-]+)/i)
-  const dispMatch = fromPart.match(/(dispatch:[a-z0-9_-]+)/i)
+function parseInterAgentPrompt(prompt: string): InterAgentPrompt | null {
+  const text = prompt.replace(/\r\n/g, '\n').trimStart()
+  const envelope = text.match(/^─{2,}\s*From:\s*(.+?)\s*\(([a-zA-Z0-9_-]+)\)\s*─{2,}/)
+  if (!envelope) return null
   return {
-    mailType,
-    fromSessionId: sidMatch ? sidMatch[1].toLowerCase() : undefined,
-    fromBotName: botMatch ? botMatch[1].trim() : undefined,
-    fromRunId: runMatch ? runMatch[1].toLowerCase() : undefined,
-    fromStructWorkerHandle: swMatch ? swMatch[1].toLowerCase() : undefined,
-    fromDispatchHandle: dispMatch ? dispMatch[1].toLowerCase() : undefined,
-    fromHandleRaw: fromPart,
-    body: text.slice(m[0].length).trim(),
+    mailType: envelope[2].toLowerCase(),
+    fromHandleRaw: envelope[1].trim(),
+    body: text.slice(envelope[0].length).trim(),
     replyMessageId: text.match(/\[Reply: [^\n]*?orchestration\s+reply\s+--id\s+(msg_[a-z0-9_]+)[^\n]*\]\s*\n─{60}\s*$/i)?.[1]
   }
 }
 
-/** Recognizes a worker-preamble text shape; caller must corroborate it with runtime task metadata. */
-export function isOrcaWorkerPreamble(prompt: string): boolean {
-  return /^You are working inside Orca, a multi-agent IDE\.\s*Your task ID is:\s*task_/i.test((prompt || '').trimStart())
-}
-
-/**
- * Parses a possible report-back instruction. Commands quoted by a human also match this syntax;
- * the result is never proof of the current prompt's origin without a matching addressed inbox request.
- */
-export function parseDelegatedLaunchPrompt(prompt: string): ParsedDelegatedLaunchPrompt | null {
-  const text = (prompt || '').trim()
-  if (!text) return null
-
-  const lines = text.replace(/```[\s\S]*?(?:```|$)/g, '').split(/\r?\n/)
-  for (const line of lines) {
-    if (/^\s*>/.test(line) || line.includes('`')) continue
-    if (/orchestration\s+send\b/i.test(line)) {
-      const hasReportType = /--type(?:=|\s+)["']?(?:status|worker_done|answer|merge_ready)\b/i.test(line)
-      const toMatch = line.match(
-        /--to(?:=|\s+)["']?((?:chat:)?orca_session_id:[a-f0-9-]{8,}|bot:[^\s"'`]+|structworker_[a-f0-9-]{8,}|dispatch:[a-z0-9_-]+|run:run_[a-z0-9_-]+)["']?/i
-      )
-      if (hasReportType && toMatch) {
-        return { targetHandle: toMatch[1].trim() }
-      }
-    }
-    if (/orchestration\s+reply\b/i.test(line)) {
-      const idMatch = line.match(/--id(?:=|\s+)["']?(msg_[a-z0-9_]+)["']?/i)
-      if (idMatch) {
-        return { replyMessageId: idMatch[1].trim() }
-      }
-    }
-  }
-
-  if (/任务式指挥单/.test(text)) {
-    const senderMatch = text.match(
-      /发起方[^\r\n]*?((?:chat:)?orca_session_id:[a-f0-9-]{8,}|bot:[^\s"'`）)]+|structworker_[a-f0-9-]{8,})/i
-    )
-    if (senderMatch) {
-      return { targetHandle: senderMatch[1].trim() }
-    }
-  }
-
-  return null
-}
-
-function normalizeWhitespace(text: string): string {
-  return (text || '').replace(/\s+/g, ' ').trim()
-}
-
 /** Compare only known host envelope framing; appended human instructions are not part of a mail body. */
-function matchesInboxBody(parsed: ParsedInterAgentPrompt, message: RawInboxMessage): boolean {
+function matchesInboxBody(parsed: InterAgentPrompt, message: RawInboxMessage): boolean {
   let tail = (parsed.body || '').trim().replace(/\n─{60}\s*$/, '').trim()
   if (tail.startsWith('Subject: ')) {
     const firstNewline = tail.indexOf('\n')
@@ -382,1085 +236,744 @@ function matchesInboxBody(parsed: ParsedInterAgentPrompt, message: RawInboxMessa
     const suffix = `[Payload: ${message.payload}]`
     if (tail.endsWith(suffix)) tail = tail.slice(0, -suffix.length).trim()
   }
-  const body = normalizeWhitespace(message.body || '')
-  const observed = normalizeWhitespace(tail)
-  if (!body || !observed) return false
-  if (body === observed) return true
-  // A visibly shortened worktree prompt may supply only the beginning of the body.
-  // Never treat arbitrary extra text after a real historical message as its original delivery.
-  if (/(?:\.\.\.|…)$/.test(observed)) {
-    const prefix = observed.replace(/(?:\.\.\.|…)$/, '').trim()
-    return prefix.length >= 32 && body.startsWith(prefix)
-  }
-  return false
+  const body = (message.body || '').trim().replace(/\r\n/g, '\n')
+  return Boolean(body && tail.replace(/\r\n/g, '\n') === body)
 }
 
 function parseIsoMs(iso: string | null | undefined): number {
   if (!iso) return 0
-  const ms = Date.parse(iso)
+  const ms = Date.parse(iso.replace(/^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d(?:\.\d+)?)$/, '$1T$2Z'))
   return Number.isFinite(ms) ? ms : 0
 }
 
-function isChildActive(child: RawPsChild): boolean {
-  const st = (child.state || '').toLowerCase()
-  const mem = (child.membership || '').toLowerCase()
-  if (mem === 'completed' || mem === 'exited' || mem === 'stopped') return false
-  return (
-    st === 'working' ||
-    st === 'running' ||
-    st === 'queued' ||
-    st === 'starting' ||
-    st === 'blocked' ||
-    st === 'waiting' ||
-    st === 'pending' ||
-    st === 'active'
-  )
+type JsonRow = Record<string, unknown>
+
+function row(value: unknown): JsonRow {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as JsonRow : {}
 }
 
-const DELEGATION_REQUEST_TYPES = new Set(['question', 'handoff', 'directive', 'dispatch'])
-const AGENT_REPLY_TYPES = new Set(['status', 'worker_done', 'answer', 'merge_ready'])
-const UNREAD_DELEGATION_WINDOW_MS = 2 * 60 * 1000
-
-function isDynamicOrchestrationHandle(handle: string): boolean {
-  const lower = handle.trim().toLowerCase()
-  return lower.startsWith('structworker_') || lower.startsWith('dispatch:') || lower.startsWith('run:')
+function rows(value: unknown): JsonRow[] {
+  return Array.isArray(value) ? value.map(row) : []
 }
 
-function normalizeDispatchHandle(id: string | null | undefined): string {
-  const clean = (id || '').trim().toLowerCase()
-  if (!clean) return ''
-  return clean.startsWith('dispatch:') ? clean : `dispatch:${clean}`
+function str(value: unknown): string {
+  return typeof value === 'string' ? value : ''
 }
 
-function extractIncarnationSessionId(incarnation: string | null | undefined): string {
-  const m = (incarnation || '').trim().match(/^structured:([a-f0-9-]+)$/i)
-  return m ? m[1].toLowerCase() : ''
+function epoch(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : parseIsoMs(str(value))
 }
 
-/**
- * Enriches live sessions with `activeChildCount`, `hasLiveParent`, `isSupervisedWorker`, `isAgentLaunchedDelegation`,
- * `botName`, `activityTitle`, prompt mail envelope metadata, and inter-agent delegation timestamps from
- * `worktree ps` + `orchestration inbox` + `orchestration worker-list` + `orchestration run-list`:
- * - Normalizes all session IDs (`bareSessionId`) and structured pane keys (`structured-agent-session-<uuid>:<convId>`)
- * - Resolves `orca_session_id:`, `chat:orca_session_id:`, `bot:`, `run:<run_id>`, `structworker_<uuid>`, AND `dispatch:<id>` handles
- * - Preserves coordinator -> subordinate direction so coordinators answering/steering workers never invert hierarchy
- * - Propagates active child/delegated-peer counts across arbitrary multi-hop chains (`Bot -> Sub-Coord -> Worker`)
- * - Detects `agent launch` delegated sessions with explicit report-back instructions before completion
- */
-export function applyWorktreeHierarchy(
-  sessions: LiveSession[],
-  worktrees: readonly RawPsWorktree[],
-  inboxMessages: readonly RawInboxMessage[] = [],
-  nowMs = Date.now(),
-  workers: readonly RawWorkerRow[] = [],
-  runs: readonly RawRunRow[] = [],
-  launchDelegationsBySessionId: ReadonlyMap<string, ParsedDelegatedLaunchPrompt> = new Map()
-): LiveSession[] {
-  const psByPane = new Map<string, RawPsAgent>()
-  const psBySessionId = new Map<string, RawPsAgent>()
-  const botByPane = new Map<string, string>()
-  const botBySessionId = new Map<string, string>()
+function nativeId(session: LiveSession): string {
+  return formatSessionRef(session.nativeSessionId ?? session.id)
+}
 
-  for (const w of worktrees) {
-    const worktreeBot = (w.bot || '').trim() || (w.repo === 'Bots' ? (w.displayName || '').trim() : '')
-    for (const a of w.agents ?? []) {
-      if (a.paneKey) {
-        psByPane.set(a.paneKey, a)
-        if (worktreeBot) botByPane.set(a.paneKey, worktreeBot)
-      }
-      const aid = bareSessionId(a.orcaSessionId)
-      if (aid) {
-        psBySessionId.set(aid, a)
-        if (worktreeBot) botBySessionId.set(aid, worktreeBot)
-      }
-    }
-  }
+function onHost(host?: string): string[] {
+  return ['--environment', host || 'local']
+}
 
-  const livePaneKeys = new Set<string>()
-  const sessionById = new Map<string, LiveSession>()
-  const sessionByPane = new Map<string, LiveSession>()
-  const sessionsByBotName = new Map<string, LiveSession[]>()
-  const resolvedBotById = new Map<string, string>()
+function unique<T>(values: readonly T[]): T | undefined {
+  const distinct = new Set(values)
+  return distinct.size === 1 ? values[0] : undefined
+}
 
-  for (const s of sessions) {
-    const sid = bareSessionId(s.id)
-    const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySessionId.get(sid)
-    const paneKey = s.paneKey || ps?.paneKey || ''
-    const botName =
-      (paneKey ? botByPane.get(paneKey) : undefined) ??
-      botBySessionId.get(sid) ??
-      (s.repo === 'Bots' ? s.workspace : undefined)
-    if (paneKey) {
-      livePaneKeys.add(paneKey)
-      sessionByPane.set(paneKey, s)
-    }
-    sessionById.set(sid, s)
-    if (botName) {
-      resolvedBotById.set(sid, botName)
-      const key = botName.toLowerCase()
-      const list = sessionsByBotName.get(key) ?? []
-      list.push(s)
-      sessionsByBotName.set(key, list)
-    }
-  }
+function coverageOf(result: JsonRow, bounded = false): Coverage {
+  const hasErrors = (value: unknown) => Object.keys(row(value)).length > 0 || (Array.isArray(value) && value.length > 0)
+  if (hasErrors(result.partialHostErrors) || hasErrors(result.hostErrors)) return 'partial'
+  return bounded || result.truncated === true || row(result.scope).source === 'bound' ? 'bounded' : 'complete'
+}
 
-  const sessionFromPaneKey = (paneKey: string | null | undefined): LiveSession | undefined => {
-    if (!paneKey) return undefined
-    const exact = sessionByPane.get(paneKey)
-    if (exact) return exact
-    const extractedId = extractSessionIdFromPaneKey(paneKey)
-    return extractedId ? sessionById.get(extractedId) : undefined
-  }
+function inboxMessages(result: JsonRow): RawInboxMessage[] {
+  return rows(result.messages).map((m) => ({
+    id: str(m.id), type: str(m.type), from_handle: str(m.from_handle), to_handle: str(m.to_handle),
+    sender_pane_key: str(m.sender_pane_key), run_id: str(m.run_id), delivered_at: str(m.delivered_at),
+    body: str(m.body), subject: str(m.subject), payload: typeof m.payload === 'string' ? m.payload :
+      m.payload ? JSON.stringify(m.payload) : ''
+  }))
+}
 
-  // Pick a Bot's Home Chat when a handle only specifies `bot:<name>` without an explicit chat/session id.
-  const resolveBotHome = (botName: string): LiveSession | undefined => {
-    const list = sessionsByBotName.get(botName.trim().toLowerCase())
-    if (!list || list.length === 0) return undefined
-    if (list.length === 1) return list[0]
-    return (
-      list.find((s) => s.title.trim().toLowerCase() === botName.trim().toLowerCase()) ??
-      list.find((s) => /主聊天|Home Chat/i.test(s.title)) ??
-      list[0]
-    )
-  }
+export function verifyDispatchInput(
+  input: string, taskSpec: string, sessionId: string, dispatchId: string, taskId: string
+): { coordinator: string } | null {
+  const normalized = input.replace(/\r\n/g, '\n').trim()
+  const marker = '\n=== TASK ===\n'
+  const offset = normalized.indexOf(marker)
+  if (!/^You are working inside Orca, a multi-agent IDE\.(?: You are a dispatched worker\.)?\n/.test(normalized) || offset < 0) return null
+  const header = normalized.slice(0, offset).split('\n')
+  if (!header.includes(`Your task ID is: ${taskId}`) ||
+      !header.includes(`Your Orca session ID is: ${formatSessionRef(sessionId)}`) ||
+      !header.some((line) => line.split(/\s+/).includes(dispatchId)) ||
+      normalized.slice(offset + marker.length).trim() !== taskSpec.replace(/\r\n/g, '\n').trim()) return null
+  const coordinator = header.find((line) => line.startsWith("Your coordinator's Orca session ID is: "))
+  return { coordinator: coordinator?.split(' is: ')[1]?.trim() ?? '' }
+}
 
-  // Parse prompt envelopes for every live session up front (used in handle inference and parent graph).
-  const parsedPromptById = new Map<string, ParsedInterAgentPrompt | null>()
-  for (const s of sessions) {
-    const sid = bareSessionId(s.id)
-    const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySessionId.get(sid)
-    const prompt = (ps?.prompt ?? s.prompt ?? '').trim()
-    parsedPromptById.set(sid, prompt ? parseInterAgentPrompt(prompt) : null)
-  }
+interface WorkerOwner {
+  host: string
+  id: string
+  dispatch: string
+  task: string
+  run: string
+  incarnation: string
+  handle: string
+  state: string
+  released: boolean
+}
 
-  const msgById = new Map<string, RawInboxMessage>()
-  for (const m of inboxMessages) {
-    if (m.id) msgById.set(m.id, m)
-  }
-
-  const resolveBaseHandle = (handle: string | null | undefined): LiveSession | undefined => {
-    if (!handle) return undefined
-    const clean = handle.trim()
-    const sidMatch = clean.match(/^(?:chat:)?orca_session_id:([a-f0-9-]+)$/i)
-    if (sidMatch) return sessionById.get(sidMatch[1].toLowerCase())
-    const botMatch = clean.match(/^bot:(.+)$/i)
-    if (botMatch) return resolveBotHome(botMatch[1])
-    return undefined
-  }
-
-  // Unified dynamic handle map for `structworker_<uuid>`, `dispatch:<id>`, and `run:<run_id>`.
-  const handleToSession = new Map<string, LiveSession>()
-  const supervisedWorkerIds = new Set<string>()
-  const workerRunIdsBySession = new Map<string, Set<string>>()
-  const workerTasksBySession = new Map<string, Set<string>>()
-
-  const registerHandle = (handle: string | null | undefined, target: LiveSession | undefined): boolean => {
-    if (!handle || !target) return false
-    const key = handle.trim().toLowerCase()
-    if (!key || !isDynamicOrchestrationHandle(key)) return false
-    if (handleToSession.has(key)) return false
-    handleToSession.set(key, target)
-    return true
-  }
-
-  const registerWorkerSession = (w: RawWorkerRow, target: LiveSession): boolean => {
-    let added = false
-    const sid = bareSessionId(target.id)
-    supervisedWorkerIds.add(sid)
-    if (w.taskId) {
-      const tasks = workerTasksBySession.get(sid) ?? new Set<string>()
-      tasks.add(w.taskId.trim())
-      workerTasksBySession.set(sid, tasks)
-    }
-    if (w.runId) {
-      const runKey = w.runId.trim().toLowerCase()
-      if (runKey) {
-        let set = workerRunIdsBySession.get(sid)
-        if (!set) {
-          set = new Set<string>()
-          workerRunIdsBySession.set(sid, set)
-        }
-        set.add(runKey)
-      }
-    }
-    const termHandles = [w.agentTerminalHandle, w.resource?.terminalHandle, w.terminal]
-    for (const th of termHandles) {
-      if (registerHandle(th, target)) added = true
-    }
-    const dispatchIds = [
-      w.dispatchId,
-      w.resource?.originDispatchId,
-      w.resource?.ownerDispatchId,
-      ...(w.resource?.priorOwnerDispatchIds ?? [])
-    ]
-    for (const did of dispatchIds) {
-      const dh = normalizeDispatchHandle(did)
-      if (dh && registerHandle(dh, target)) added = true
-    }
-    return added
-  }
-
-  const resolveHandle = (handle: string | null | undefined): LiveSession | undefined => {
-    const base = resolveBaseHandle(handle)
-    if (base) return base
-    if (!handle) return undefined
-    return handleToSession.get(handle.trim().toLowerCase())
-  }
-
-  // Pass 1: Bind `structworker_*` and `dispatch:*` directly from `worker-list --full` (`endpointIncarnation`).
-  for (const w of workers) {
-    const incSid = extractIncarnationSessionId(w.resource?.endpointIncarnation)
-    const target = incSid ? sessionById.get(incSid) : undefined
-    if (target) registerWorkerSession(w, target)
-  }
-
-  // Pass 2: Bind `structworker_*`, `dispatch:*`, and `run:*` from `inbox` `sender_pane_key` (handles rotated conv suffixes).
-  for (const m of inboxMessages) {
-    const sender = sessionFromPaneKey(m.sender_pane_key)
-    if (sender && m.from_handle) {
-      registerHandle(m.from_handle, sender)
-    }
-  }
-
-  // Resolve only structured runtime records. Prompt text is never a source of run ownership.
-  for (let pass = 0; pass < 3; pass += 1) {
-    let changed = false
-
-    // 3a. Re-bind workers whose `structworker_*` handle was resolved via `sender_pane_key` or `thread_id`.
-    for (const w of workers) {
-      const known =
-        resolveHandle(w.agentTerminalHandle) ??
-        resolveHandle(w.resource?.terminalHandle) ??
-        resolveHandle(w.terminal) ??
-        resolveHandle(normalizeDispatchHandle(w.dispatchId))
-      if (known && registerWorkerSession(w, known)) changed = true
-    }
-
-    // 3b. Map `run:<id>` -> coordinator session from `run-list --full` (`coordinator_handle`).
-    for (const r of runs) {
-      const runId = (r.id || '').trim().toLowerCase()
-      if (!runId || !r.coordinator_handle) continue
-      const coord = resolveHandle(r.coordinator_handle)
-      const runHandle = runId.startsWith('run:') ? runId : `run:${runId}`
-      if (coord && registerHandle(runHandle, coord)) changed = true
-    }
-
-    // 3c. Propagate dynamic handles through `thread_id` replies in both directions.
-    for (const m of inboxMessages) {
-      if (!m.thread_id) continue
-      const orig = msgById.get(m.thread_id)
-      if (!orig) continue
-      const responder = resolveHandle(m.from_handle) ?? sessionFromPaneKey(m.sender_pane_key)
-      if (responder && orig.to_handle && registerHandle(orig.to_handle, responder)) {
-        changed = true
-      }
-      const origTarget = resolveHandle(orig.to_handle)
-      if (origTarget && m.from_handle && registerHandle(m.from_handle, origTarget)) {
-        changed = true
-      }
-    }
-
-    if (!changed) break
-  }
-
-  const labelForSession = (target: LiveSession | undefined): string | undefined => {
-    if (!target) return undefined
-    return resolvedBotById.get(bareSessionId(target.id)) || target.title || target.workspace || undefined
-  }
-
-  // Build parentPaneKey ancestry helper so coordinator <-> subordinate direction is always respected.
-  const isParentPaneDescendant = (childId: string, ancestorId: string): boolean => {
-    const child = sessionById.get(childId)
-    const anc = sessionById.get(ancestorId)
-    if (!child || !anc) return false
-    const ancPane = anc.paneKey || psBySessionId.get(ancestorId)?.paneKey || ''
-    const visited = new Set<string>()
-    let cur: string | null = (child.paneKey ? psByPane.get(child.paneKey) : psBySessionId.get(childId))?.parentPaneKey || null
-    while (cur && !visited.has(cur)) {
-      if ((ancPane && cur === ancPane) || extractSessionIdFromPaneKey(cur) === ancestorId) return true
-      visited.add(cur)
-      const nextPs = psByPane.get(cur) ?? (extractSessionIdFromPaneKey(cur) ? psBySessionId.get(extractSessionIdFromPaneKey(cur)) : undefined)
-      cur = nextPs?.parentPaneKey || null
-    }
-    return false
-  }
-
-  // Link supervised workers to their live Run coordinator (authoritative even when `parentPaneKey` is null).
-  const runWorkersByCoord = new Map<string, Set<string>>()
-  const liveRunParentBySession = new Map<string, LiveSession>()
-  for (const [workerSid, runIds] of workerRunIdsBySession.entries()) {
-    for (const runId of runIds) {
-      const runHandle = runId.startsWith('run:') ? runId : `run:${runId}`
-      const coord = resolveHandle(runHandle)
-      if (!coord) continue
-      const coordId = bareSessionId(coord.id)
-      if (coordId === workerSid) continue
-      let set = runWorkersByCoord.get(coordId)
-      if (!set) {
-        set = new Set<string>()
-        runWorkersByCoord.set(coordId, set)
-      }
-      set.add(workerSid)
-      if (!liveRunParentBySession.has(workerSid)) {
-        liveRunParentBySession.set(workerSid, coord)
-      }
-    }
-  }
-
-  // Compute direct in-session running children per session id.
-  const directChildrenById = new Map<string, number>()
-  for (const s of sessions) {
-    const sid = bareSessionId(s.id)
-    const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySessionId.get(sid)
-    const count = (ps?.children ?? []).filter(isChildActive).length
-    if (count > 0) directChildrenById.set(sid, count)
-  }
-
-  // Process inbox messages chronologically (oldest -> newest) so delegation direction is established before replies/asks.
-  const sortedInbox = [...inboxMessages].sort((a, b) => parseIsoMs(a.created_at) - parseIsoMs(b.created_at))
-  const delegatedTargetsByCoord = new Map<string, Set<string>>()
-  const lastOutReplyById = new Map<string, { ts: number; to: LiveSession }>()
-  const lastInDelegById = new Map<string, { ts: number; from: LiveSession }>()
-  const repliedThreadIds = new Set<string>()
-  for (const m of sortedInbox) {
-    if (m.thread_id && AGENT_REPLY_TYPES.has((m.type || '').toLowerCase())) {
-      repliedThreadIds.add(m.thread_id)
-    }
-  }
-
-  const isKnownSubordinate = (workerId: string, coordId: string): boolean => {
-    if (isParentPaneDescendant(workerId, coordId)) return true
-    if (runWorkersByCoord.get(coordId)?.has(workerId)) return true
-    if (delegatedTargetsByCoord.get(coordId)?.has(workerId)) return true
-    // Non-Bot asking a Bot is normally subordinate -> Bot unless the Bot explicitly delegated the reverse way.
-    if (resolvedBotById.has(coordId) && !resolvedBotById.has(workerId)) return true
-    return false
-  }
-
-  const unreadDelegationsBySender = new Map<string, number>()
-
-  for (const m of sortedInbox) {
-    const msgType = (m.type || '').toLowerCase()
-    const ts = parseIsoMs(m.created_at)
-    if (ts <= 0) continue
-    const fromSess = resolveHandle(m.from_handle) ?? sessionFromPaneKey(m.sender_pane_key)
-    const toSess = resolveHandle(m.to_handle)
-    if (!fromSess || !toSess || bareSessionId(fromSess.id) === bareSessionId(toSess.id)) continue
-
-    const fid = bareSessionId(fromSess.id)
-    const tid = bareSessionId(toSess.id)
-
-    if (DELEGATION_REQUEST_TYPES.has(msgType)) {
-      // Subordinate asking its coordinator/Bot for clarification must NOT invert hierarchy!
-      if (msgType === 'question' && isKnownSubordinate(fid, tid)) {
-        continue
-      }
-      let set = delegatedTargetsByCoord.get(fid)
-      if (!set) {
-        set = new Set<string>()
-        delegatedTargetsByCoord.set(fid, set)
-      }
-      set.add(tid)
-      const prev = lastInDelegById.get(tid)
-      if (!prev || ts >= prev.ts) {
-        lastInDelegById.set(tid, { ts, from: fromSess })
-      }
-      // Unread recent delegation (target has not even woken up yet) counts as pending active child on sender.
-      const isUnread = m.read === 0 || m.read === false
-      const isReplied = Boolean(m.id && repliedThreadIds.has(m.id))
-      if (isUnread && !isReplied && nowMs - ts <= UNREAD_DELEGATION_WINDOW_MS) {
-        unreadDelegationsBySender.set(fid, (unreadDelegationsBySender.get(fid) ?? 0) + 1)
-      }
-    } else if (AGENT_REPLY_TYPES.has(msgType)) {
-      if (msgType === 'worker_done') {
-        // `worker_done` is ALWAYS child -> coordinator (even when addressed to a sub-coordinator's `dispatch:` handle).
-        let set = delegatedTargetsByCoord.get(tid)
-        if (!set) {
-          set = new Set<string>()
-          delegatedTargetsByCoord.set(tid, set)
-        }
-        set.add(fid)
-        const prev = lastOutReplyById.get(fid)
-        if (!prev || ts >= prev.ts) {
-          lastOutReplyById.set(fid, { ts, to: toSess })
-        }
-        continue
-      }
-      // Coordinator answering or steering its own subordinate is NOT an upward status report!
-      if (isKnownSubordinate(tid, fid)) {
-        continue
-      }
-      const toIsDispatch = (m.to_handle || '').trim().toLowerCase().startsWith('dispatch:')
-      if (toIsDispatch && (msgType === 'answer' || (supervisedWorkerIds.has(tid) && !supervisedWorkerIds.has(fid)))) {
-        continue
-      }
-      const prev = lastOutReplyById.get(fid)
-      if (!prev || ts >= prev.ts) {
-        lastOutReplyById.set(fid, { ts, to: toSess })
-      }
-    }
-  }
-
-  const resolvePromptSender = (parsed: ParsedInterAgentPrompt | null): LiveSession | undefined => {
-    if (!parsed) return undefined
-    if (parsed.fromSessionId) {
-      const byId = sessionById.get(parsed.fromSessionId)
-      if (byId) return byId
-    }
-    if (parsed.fromBotName) {
-      const byBot = resolveBotHome(parsed.fromBotName)
-      if (byBot) return byBot
-    }
-    if (parsed.fromStructWorkerHandle) {
-      const bySw = resolveHandle(parsed.fromStructWorkerHandle)
-      if (bySw) return bySw
-    }
-    if (parsed.fromDispatchHandle) {
-      const byDisp = resolveHandle(parsed.fromDispatchHandle)
-      if (byDisp) return byDisp
-    }
-    if (parsed.fromRunId) {
-      const byRun = resolveHandle(`run:${parsed.fromRunId}`)
-      if (byRun) return byRun
-    }
-    return undefined
-  }
-
-  // A mail-looking prompt is untrusted content until an actual inbox record corroborates
-  // its recipient, sender, type and body/message ID. Quoted examples must not invent parents.
-  for (const s of sessions) {
-    const sid = bareSessionId(s.id)
-    const parsed = parsedPromptById.get(sid)
-    if (!parsed) continue
-    const sender = resolvePromptSender(parsed)
-    const matched = inboxMessages.some((m) => {
-      if ((m.type || '').toLowerCase() !== parsed.mailType) return false
-      if (bareSessionId(resolveHandle(m.to_handle)?.id) !== sid) return false
-      const from = resolveHandle(m.from_handle) ?? sessionFromPaneKey(m.sender_pane_key)
-      if (!sender || !from || bareSessionId(sender.id) !== bareSessionId(from.id)) return false
-      if (parsed.replyMessageId && m.id !== parsed.replyMessageId) return false
-      return matchesInboxBody(parsed, m)
-    })
-    if (!matched) parsedPromptById.set(sid, null)
-  }
-
-  // Resolve explicit agent-launched delegation targets (both from `worktree ps` prompt prefix and full transcript probe).
-  const launchTargetById = new Map<string, LiveSession>()
-  for (const s of sessions) {
-    const sid = bareSessionId(s.id)
-    if (resolvedBotById.has(sid)) continue
-    const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySessionId.get(sid)
-    const prompt = (ps?.prompt ?? s.prompt ?? '').trim()
-    if (parseInterAgentPrompt(prompt) && !parsedPromptById.get(sid)) continue
-    const detected = launchDelegationsBySessionId.get(sid) ?? (prompt ? parseDelegatedLaunchPrompt(prompt) : null)
-    if (!detected) continue
-    let target: LiveSession | undefined
-    if (detected.targetHandle) {
-      target = resolveHandle(detected.targetHandle)
-    } else if (detected.replyMessageId) {
-      const orig = msgById.get(detected.replyMessageId)
-      if (orig) {
-        target = resolveHandle(orig.from_handle) ?? sessionFromPaneKey(orig.sender_pane_key)
-      }
-    }
-    if (target && bareSessionId(target.id) !== sid) {
-      const targetId = bareSessionId(target.id)
-      const inbox = detected.replyMessageId ? msgById.get(detected.replyMessageId) : undefined
-      const matchingInbox = inboxMessages.some((m) =>
-        DELEGATION_REQUEST_TYPES.has((m.type || '').toLowerCase()) &&
-        bareSessionId(resolveHandle(m.to_handle)?.id) === sid &&
-        bareSessionId((resolveHandle(m.from_handle) ?? sessionFromPaneKey(m.sender_pane_key))?.id) === targetId &&
-        ((inbox && m.id === inbox.id && Boolean(parsedPromptById.get(sid))) ||
-          Boolean(m.body && normalizeWhitespace(prompt) === normalizeWhitespace(m.body)))
-      )
-      // Parent/worker metadata proves session topology, not who authored this new prompt.
-      // A copied report command in an existing child must still become a human review turn.
-      if (matchingInbox) {
-        launchTargetById.set(sid, target)
-      }
-    }
-  }
-
-  // Build unified directed child -> parent edges for multi-hop active child propagation (`Bot -> Coord A -> Coord B -> Worker`).
-  const parentIdsByChild = new Map<string, Set<string>>()
-  const addParentEdge = (childId: string, parentId: string): void => {
-    if (!childId || !parentId || childId === parentId) return
-    let set = parentIdsByChild.get(childId)
-    if (!set) {
-      set = new Set<string>()
-      parentIdsByChild.set(childId, set)
-    }
-    set.add(parentId)
-  }
-
-  // Add authoritative `worker-list` + `run-list` child -> coordinator edges.
-  for (const [coordId, workerSet] of runWorkersByCoord.entries()) {
-    for (const workerSid of workerSet) {
-      addParentEdge(workerSid, coordId)
-    }
-  }
-
-  for (const s of sessions) {
-    const sid = bareSessionId(s.id)
-    const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySessionId.get(sid)
-    const parentPane = ps?.parentPaneKey || null
-    if (parentPane) {
-      const parentSess = sessionFromPaneKey(parentPane)
-      if (parentSess) addParentEdge(sid, bareSessionId(parentSess.id))
-    }
-
-    const parsed = parsedPromptById.get(sid)
-    const stateStartedAt =
-      typeof ps?.stateStartedAt === 'number' && Number.isFinite(ps.stateStartedAt)
-        ? ps.stateStartedAt
-        : s.stateStartedAt
-
-    if (parsed && DELEGATION_REQUEST_TYPES.has(parsed.mailType)) {
-      const requester = resolvePromptSender(parsed)
-      if (requester) {
-        const rid = bareSessionId(requester.id)
-        // Only link if requester is NOT actually our subordinate asking a question.
-        if (!(parsed.mailType === 'question' && isKnownSubordinate(rid, sid))) {
-          addParentEdge(sid, rid)
-        }
-      }
-    } else if (!resolvedBotById.has(sid)) {
-      // Mid-chain coordinator receiving a downstream `worker_done`/status callback (or supervised worker)
-      // while still operating under an unreplied upstream delegation.
-      const inDeleg = lastInDelegById.get(sid)
-      const outReply = lastOutReplyById.get(sid)
-      const hasUnrepliedUpstream = Boolean(inDeleg && (!outReply || inDeleg.ts > outReply.ts))
-      if (
-        hasUnrepliedUpstream &&
-        inDeleg &&
-        (Boolean(parsed) || supervisedWorkerIds.has(sid) || !stateStartedAt || stateStartedAt <= inDeleg.ts + 15_000)
-      ) {
-        addParentEdge(sid, bareSessionId(inDeleg.from.id))
-      }
-    }
-
-    // Link an active `agent launch` delegated task back to its launcher unless the launcher has moved on to a newer human turn.
-    const launchTarget = launchTargetById.get(sid)
-    if (launchTarget) {
-      const targetId = bareSessionId(launchTarget.id)
-      const targetPs = (launchTarget.paneKey ? psByPane.get(launchTarget.paneKey) : undefined) ?? psBySessionId.get(targetId)
-      const targetStartedAt =
-        typeof targetPs?.stateStartedAt === 'number' && Number.isFinite(targetPs.stateStartedAt)
-          ? targetPs.stateStartedAt
-          : launchTarget.stateStartedAt
-      const targetParsed = parsedPromptById.get(targetId)
-      const targetMovedOnToNewHumanTurn = Boolean(
-        !targetParsed && targetStartedAt && stateStartedAt && targetStartedAt > stateStartedAt + 10_000
-      )
-      if (!targetMovedOnToNewHumanTurn) {
-        addParentEdge(sid, targetId)
-      }
-    }
-  }
-
-  // Propagate every active child/worker upward across arbitrary hops (counting distinct active descendants per ancestor).
-  const activeDescendantsById = new Map<string, Set<string>>()
-  for (const s of sessions) {
-    const sid = bareSessionId(s.id)
-    const ownDirect = directChildrenById.get(sid) ?? 0
-    const isActiveSource =
-      s.rawState === 'working' || s.rawState === 'blocked' || s.rawState === 'waiting' || ownDirect > 0
-    if (!isActiveSource) continue
-
-    const visited = new Set<string>([sid])
-    const queue: string[] = [...(parentIdsByChild.get(sid) ?? [])]
-    while (queue.length > 0) {
-      const ancId = queue.shift()!
-      if (visited.has(ancId)) continue
-      visited.add(ancId)
-      let desc = activeDescendantsById.get(ancId)
-      if (!desc) {
-        desc = new Set<string>()
-        activeDescendantsById.set(ancId, desc)
-      }
-      desc.add(sid)
-      for (const nextParent of parentIdsByChild.get(ancId) ?? []) {
-        if (!visited.has(nextParent)) queue.push(nextParent)
-      }
-    }
-  }
-
-  return sessions.map((s) => {
-    const sid = bareSessionId(s.id)
-    const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySessionId.get(sid)
-    const paneKey = s.paneKey || ps?.paneKey || ''
-    const directChildren = directChildrenById.get(sid) ?? 0
-    const delegatedDescendants = activeDescendantsById.get(sid)?.size ?? 0
-    const unreadPending = unreadDelegationsBySender.get(sid) ?? 0
-    const parentPane = ps?.parentPaneKey || null
-    const parentSess = parentPane ? sessionFromPaneKey(parentPane) : undefined
-    const runParentSess = liveRunParentBySession.get(sid)
-    const hasLiveParent = Boolean(
-      (parentPane && (livePaneKeys.has(parentPane) || psByPane.has(parentPane) || parentSess)) || runParentSess
-    )
-    const isSupervisedWorker = supervisedWorkerIds.has(sid)
-    const botName = resolvedBotById.get(sid)
-    const activityTitle = (ps?.activity?.title || '').trim() || undefined
-    const prompt = (ps?.prompt ?? s.prompt ?? '').trim() || undefined
-    const stateStartedAt =
-      typeof ps?.stateStartedAt === 'number' && Number.isFinite(ps.stateStartedAt)
-        ? ps.stateStartedAt
-        : s.stateStartedAt
-    const parsed = parsedPromptById.get(sid) ?? null
-
-    const outReply = lastOutReplyById.get(sid)
-    const inDeleg = lastInDelegById.get(sid)
-    const launchTarget = launchTargetById.get(sid)
-
-    const promptRequester = parsed && DELEGATION_REQUEST_TYPES.has(parsed.mailType) ? resolvePromptSender(parsed) : undefined
-    const validPromptRequester =
-      promptRequester && !(parsed?.mailType === 'question' && isKnownSubordinate(bareSessionId(promptRequester.id), sid))
-        ? promptRequester
-        : undefined
-    const delegatedReviewerName =
-      labelForSession(validPromptRequester) ??
-      labelForSession(launchTarget) ??
-      (hasLiveParent ? labelForSession(parentSess ?? runParentSess) : undefined) ??
-      (!botName && (parsed || isSupervisedWorker || Boolean(outReply)) && (inDeleg || outReply)
-        ? labelForSession(inDeleg?.from ?? outReply?.to)
-        : undefined)
-
-    const outReplyToIsBot = outReply ? resolvedBotById.has(bareSessionId(outReply.to.id)) : false
-    const taskId = prompt?.match(/^You are working inside Orca, a multi-agent IDE\.\s*Your task ID is:\s*(task_[a-z0-9_-]+)/i)?.[1]
-    const workerRequestVerified = inboxMessages.some((message) =>
-      DELEGATION_REQUEST_TYPES.has((message.type || '').toLowerCase()) &&
-      bareSessionId(resolveHandle(message.to_handle)?.id) === sid &&
-      Boolean(resolveHandle(message.from_handle) ?? sessionFromPaneKey(message.sender_pane_key)) &&
-      Boolean(message.body && normalizeWhitespace(message.body) === normalizeWhitespace(prompt || ''))
-    )
-    // Task identity cannot distinguish the original launch from a human quoting that launch later.
-    const workerPreamble = Boolean(taskId && workerTasksBySession.get(sid)?.has(taskId) && workerRequestVerified)
-    const delegationEvidence = hasLiveParent ? 'parent' as const : isSupervisedWorker ? 'worker' as const :
-      (parsed || inDeleg || outReply || launchTarget) ? 'inbox' as const : undefined
-    const promptDelegationVerified = Boolean(parsed || workerPreamble || launchTarget)
-
-    return {
-      ...s,
-      paneKey,
-      activeChildCount: directChildren + delegatedDescendants + unreadPending,
-      hasLiveParent,
-      delegationEvidence,
-      promptDelegationVerified,
-      promptMailType: undefined,
-      promptMailFromSessionId: undefined,
-      promptMailFromRunId: undefined,
-      isDispatchedWorkerPrompt: undefined,
-      isAgentLaunchedDelegation: undefined,
-      isSupervisedWorker: undefined,
-      lastOutgoingAgentReplyAt: undefined,
-      lastOutgoingAgentReplyToIsBot: undefined,
-      lastIncomingDelegationAt: undefined,
-      delegatedReviewerName: undefined,
-      delegatedLaunchTargetSessionId: undefined,
-      ...(isSupervisedWorker ? { isSupervisedWorker: true } : {}),
-      ...(launchTarget
-        ? { isAgentLaunchedDelegation: true, delegatedLaunchTargetSessionId: launchTarget.id }
-        : {}),
-      ...(botName ? { botName } : {}),
-      ...(activityTitle ? { activityTitle } : {}),
-      ...(prompt ? { prompt } : {}),
-      ...(stateStartedAt ? { stateStartedAt } : {}),
-      ...(parsed?.mailType ? { promptMailType: parsed.mailType } : {}),
-      ...(parsed?.fromSessionId ? { promptMailFromSessionId: parsed.fromSessionId } : {}),
-      ...(parsed?.fromRunId ? { promptMailFromRunId: parsed.fromRunId } : {}),
-      ...(workerPreamble ? { isDispatchedWorkerPrompt: true } : {}),
-      ...(outReply ? { lastOutgoingAgentReplyAt: outReply.ts, lastOutgoingAgentReplyToIsBot: outReplyToIsBot } : {}),
-      ...(inDeleg ? { lastIncomingDelegationAt: inDeleg.ts } : {}),
-      ...(delegatedReviewerName ? { delegatedReviewerName } : {})
-    }
+function workerOwners(workers: readonly JsonRow[]): WorkerOwner[] {
+  return workers.flatMap((worker) => {
+    const resource = row(worker.resource)
+    const incarnation = str(resource.endpointIncarnation)
+    const bareId = incarnation.match(/^structured:([a-f0-9-]+)$/i)?.[1]
+    const dispatch = str(worker.dispatchId)
+    const task = str(worker.taskId)
+    const run = str(worker.runId)
+    const handle = str(worker.agentTerminalHandle)
+    const host = str(row(worker.server).id) || str(row(row(worker.projection).host).hostId) || 'local'
+    if (!bareId || !dispatch || dispatch !== str(resource.ownerDispatchId) || !task || !run ||
+        !handle || str(resource.terminalHandle) !== handle) return []
+    return [{
+      host, id: sessionKey(host, formatSessionRef(bareId)), incarnation, dispatch, task, run, handle,
+      state: str(worker.dispatchStatus),
+      released: worker.terminalState === 'released' && resource.releaseState === 'released' &&
+        epoch(resource.releaseCompletedAt) > 0 && row(resource.archive).status === 'captured'
+    }]
   })
 }
 
-const LAUNCH_PROBE_RECENT_WINDOW_MS = 15 * 60 * 1000
-const MAX_LAUNCH_PROBES_PER_POLL = 4
+function dispatchScope(owner: WorkerOwner): string {
+  return JSON.stringify([owner.incarnation, owner.dispatch])
+}
 
 export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCliAdapter {
-  let warnings: string[] = []
   let lastSessions: LiveSession[] = []
   let catalogComplete = false
-  const launchPromptCache = new Map<string, { promptKey: string; parsed: ParsedDelegatedLaunchPrompt | null }>()
+  const inputProofs = new Map<string, { key: string; coordinator: string; verified: boolean; independent: boolean; revision?: string }>()
+  const mailProofs = new Map<string, { key: string; parent: string; message: string }>()
+  let probeOffset = 0
+  const DIRECT_MAIL = new Set(['handoff', 'dispatch', 'directive', 'question'])
 
-  const warn = (message: string): void => {
-    if (!warnings.includes(message)) warnings.push(message)
-  }
-  const hasItems = (value: unknown): boolean => Boolean(value &&
-    (Array.isArray(value) ? value.length : typeof value === 'object' ? Object.keys(value).length : true))
-  const checkPartialHosts = (result: Record<string, unknown>, label: string): void => {
-    if (hasItems(result.partialHostErrors) || hasItems(result.hostErrors)) warn(`${label}：部分主机数据不可用，归属判断可能不完整`)
+  function uniqueChatTitle(session: LiveSession, title: string): boolean {
+    return Boolean(catalogComplete && title.trim() && !lastSessions.some((other) =>
+      other.id !== session.id && other.kind === 'chat' &&
+      [other.title, other.activityTitle].some((label) => label === title || label?.startsWith(`${title} `))))
   }
 
-  async function readPaged(command: string[], key: string, label: string): Promise<unknown[]> {
-    const rows: unknown[] = []
-    const seenCursors = new Set<string>()
-    let cursor: string | undefined
-    for (let pageNumber = 0; pageNumber < 20; pageNumber += 1) {
-      const response = await run([...command, '--limit', '100', '--full', '--json', ...(cursor ? ['--cursor', cursor] : [])])
-      if (!response.ok) {
-        warn(`${label}读取失败：${response.error || '未知错误'}；已保留可用会话，未确认的归属不会自动隐藏`)
-        break
-      }
-      const result = (response.result || {}) as Record<string, unknown>
-      if (!Array.isArray(result[key])) {
-        warn(`${label}返回格式不完整，无法确认全部编排关系`)
-        break
-      }
-      rows.push(...result[key] as unknown[])
-      checkPartialHosts(result, label)
-      const page = (result.page || {}) as { nextCursor?: string | null; hasMore?: boolean }
-      const next = page.nextCursor || (typeof result.nextCursor === 'string' ? result.nextCursor : undefined)
-      if (!next) {
-        if (page.hasMore || result.hasMore || result.truncated) warn(`${label}列表已截断，无法确认全部编排关系`)
-        const hasPageBoundary = Object.prototype.hasOwnProperty.call(page, 'hasMore') ||
-          Object.prototype.hasOwnProperty.call(page, 'nextCursor') || Object.prototype.hasOwnProperty.call(result, 'nextCursor')
-        if (!hasPageBoundary && (result[key] as unknown[]).length >= 100) {
-          warn(`${label}已达到 100 条读取上限，宿主未返回分页边界；编排关系可能不完整`)
-        }
-        return rows
-      }
-      if (seenCursors.has(next)) {
-        warn(`${label}分页游标重复，已停止读取；编排关系可能不完整`)
-        return rows
-      }
-      seenCursors.add(next)
+  async function readPaged(command: 'worker-list' | 'run-list', key: string): Promise<{ data: JsonRow[]; coverage: Coverage }> {
+    const data: JsonRow[] = []
+    const seen = new Set<string>()
+    let cursor = ''
+    let coverage: Coverage = 'complete'
+    for (let page = 0; page < 20; page += 1) {
+      const res = await run(['orchestration', command, '--limit', '100', '--full', '--json', ...(cursor ? ['--cursor', cursor] : [])])
+      const result = row(res.result)
+      if (!res.ok || !Array.isArray(result[key])) return { data, coverage: page ? 'partial' : 'unavailable' }
+      data.push(...rows(result[key]))
+      const boundary = command === 'worker-list' ? row(result.page) : result
+      const next = str(boundary.nextCursor)
+      const bounded = !next && (boundary.hasMore === true || (!('nextCursor' in boundary) && rows(result[key]).length >= 100))
+      const pageCoverage = coverageOf(result, bounded)
+      if (pageCoverage === 'partial' || coverage === 'complete') coverage = pageCoverage
+      if (!next) return { data, coverage }
+      if (seen.has(next)) return { data, coverage: 'partial' }
+      seen.add(next)
       cursor = next
     }
-    if (cursor) warn(`${label}分页未全部读完，编排关系可能不完整`)
-    return rows
+    return { data, coverage: 'partial' }
   }
 
-  async function tryClickNativeChat(
-    title: string,
-    options?: FocusNativeChatOptions
-  ): Promise<{ ok: boolean; via?: 'tab' | 'sidebar'; error?: string }> {
-    const clean = title.trim()
-    if (!clean) return { ok: false, error: '对话标题为空' }
-
-    const target = options?.session
-    if (target && !catalogComplete) return { ok: false, error: '会话列表不完整，无法确认标题唯一，请在工作区手动选择' }
-    const sameTitle = lastSessions.filter((s) =>
-      s.kind === 'chat' && s.title.trim() === clean &&
-      (!target || (s.worktreeId && target.worktreeId ? s.worktreeId === target.worktreeId : s.workspace === target.workspace && s.repo === target.repo))
-    )
-    if (sameTitle.length > 1) return { ok: false, error: '存在同名对话，已停止自动点击，请在工作区手动选择' }
-    const queries = [clean, clean]
-
-    const initialDelay = Math.max(0, options?.initialDelayMs ?? 0)
-    if (initialDelay > 0) await sleep(initialDelay)
-
-    let lastClickError: string | undefined
-    for (let attempt = 0; attempt < queries.length; attempt += 1) {
-      if (attempt > 0) await sleep(attempt === 1 ? 240 : 320)
-      const query = queries[attempt]
-      const snap = await run(
-        [
-          'computer',
-          'get-app-state',
-          '--app',
-          ORCA_BUNDLE_ID,
-          `--query=${query}`,
-          '--no-screenshot',
-          '--json'
-        ],
-        8000,
-        tmpdir()
-      )
-      if (!snap.ok) {
-        return { ok: false, error: snap.error || '无法读取 Orca 窗口元素' }
-      }
-      const treeText = (snap.result as { snapshot?: { treeText?: string } } | null)?.snapshot?.treeText || ''
-      const hits = findChatElementsInTree(treeText, clean, lastSessions.map((s) => s.title))
-      if (hits.length === 0) continue
-
-      let retryOnNextAttempt = false
-      for (const hit of hits) {
-        const clickArgs = [
-          'computer',
-          'click',
-          '--app',
-          ORCA_BUNDLE_ID,
-          '--element-index',
-          String(hit.index),
-          '--no-screenshot',
-          '--json'
-        ]
-        const clicked = await run(clickArgs, 8000, tmpdir())
-        if (clicked.ok) {
-          return { ok: true, via: hit.via }
-        }
-        lastClickError = clicked.error || '点击目标对话标签失败'
-        if (shouldFallbackToNextClickCandidate(clicked.error)) {
-          // Offscreen/unpainted virtualized element (`no clickable frame`): try remaining candidates or next retry snapshot.
-          retryOnNextAttempt = true
-          continue
-        }
-        return { ok: false, error: lastClickError }
-      }
-      if (!retryOnNextAttempt) break
-    }
-    return { ok: false, error: lastClickError || '未在当前窗口找到对应对话标签' }
+  async function history(session: LiveSession): Promise<JsonRow[]> {
+    const result = await run(['agent', 'read', '--id', nativeId(session), '--limit', '100', '--json', ...onHost(session.hostId)], 5000)
+    const data = row(result.result)
+    return result.ok && formatSessionRef(str(data.orcaSessionId)) === nativeId(session) ? rows(data.entries) : []
   }
 
-  async function probeLaunchDelegation(
-    sessionId: string,
-    psPrompt: string
-  ): Promise<{ ok: boolean; parsed: ParsedDelegatedLaunchPrompt | null }> {
-    const res = await run(
-      ['agent', 'read', '--json', '--id', formatSessionRef(sessionId), '--limit', '100'],
-      5000,
-      tmpdir()
-    )
-    if (!res.ok) return { ok: false, parsed: null }
-    const entries = ((res.result as { entries?: { kind?: string; role?: string; text?: string }[] } | null)?.entries ?? [])
-    const targetPrefix = normalizeWhitespace(psPrompt).slice(0, 40)
-    for (let i = entries.length - 1; i >= 0; i -= 1) {
-      const entry = entries[i]
-      if (entry.kind !== 'message' || entry.role !== 'user' || !entry.text?.trim()) continue
-      if (targetPrefix && !normalizeWhitespace(entry.text).startsWith(targetPrefix)) {
-        continue
+  function inputMatchesPreview(input: string, preview: string): boolean {
+    const actual = input.replace(/\s+/g, ' ').trim()
+    const observed = preview.replace(/\s+/g, ' ').trim()
+    if (!observed || !actual) return false
+    if (actual === observed) return true
+    return observed.length >= 190 && actual.startsWith(observed.replace(/(?:…|\.\.\.)$/, '').trimEnd())
+  }
+
+  async function focusThroughJumpPalette(session: LiveSession, current: () => boolean): Promise<boolean> {
+    const title = session.title.trim()
+    if (!uniqueChatTitle(session, title) || !session.repo) return false
+
+    const common = ['--app', ORCA_BUNDLE_ID, '--session', `review-board-${session.id}`, '--no-screenshot', '--json']
+    const before = await run(['computer', 'get-app-state', ...common, '--max-elements', '180'], 3500)
+    const { tree, windowId } = computerSnapshot(before.result)
+    const button = tree.match(JUMP_BUTTON)
+    if (!current() || !before.ok || !button || !windowId || JUMP_INPUT.test(tree)) return false
+
+    const window = [...common, '--window-id', String(windowId)]
+    const pickerArgs = ['computer', 'get-app-state', ...window, `--query=${button[0].includes('搜索') ? '跳转到' : 'Jump to'}`]
+    const opened = await run(['computer', 'click', ...window, '--element-index', button[1]], 3500)
+    if (!opened.ok) return false
+
+    let selected = false
+    try {
+      const picker = await run(pickerArgs, 3500)
+      const pickerTree = computerSnapshot(picker.result).tree
+      if (!picker.ok) return false
+      const input = pickerTree.split(/\r?\n/).find((line) => JUMP_INPUT.test(line) && !line.includes(', Value: '))
+      const index = input?.trimStart().match(/^\d+/)?.[0]
+      if (!current() || !index) return false
+      const typed = await run(['computer', 'set-value', ...window, '--element-index', index, `--value=${title}`], 3500)
+      if (!typed.ok) return false
+      const results = await run(['computer', 'get-app-state', ...window, `--query=${title}`], 3500)
+      const resultTree = computerSnapshot(results.result).tree
+      if (!results.ok || !resultTree.split(/\r?\n/).some((line) =>
+        JUMP_INPUT.test(line) && line.trimEnd().endsWith(`, Value: ${title}`)
+      )) return false
+      const matches = resultTree.split(/\r?\n/).flatMap((line) => {
+        const hit = line.match(/^\s*(\d+) text(?: \(selected\))? (.+)$/)
+        if (!hit) return []
+        const [, index, label] = hit
+        return label.startsWith(`${title} `) && label.endsWith(` ${session.repo} ${session.workspace}`) &&
+          / (?:主机：|Host: )/.test(label.slice(title.length)) ? [index] : []
+      })
+      if (!current() || matches.length !== 1) return false
+      const clicked = await run(['computer', 'click', ...window, '--element-index', matches[0], '--full-tree'], 3500)
+      if (!clicked.ok) return false
+      const knownTitles = lastSessions.map((row) => row.title)
+      let after = computerSnapshot(clicked.result).tree
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (!JUMP_INPUT.test(after) && findChatElementsInTree(after, title, knownTitles).length === 1) {
+          selected = true
+          return true
+        }
+        if (attempt < 2) {
+          const applied = await run(['computer', 'get-app-state', ...window, `--query=${title}`], 2500)
+          if (!applied.ok) break
+          after = computerSnapshot(applied.result).tree
+        }
       }
-      return { ok: true, parsed: parseDelegatedLaunchPrompt(entry.text) }
+      return false
+    } finally {
+      if (!selected) {
+        const latest = await run(pickerArgs, 2500)
+        const openPicker = computerSnapshot(latest.result).tree.split(/\r?\n/).some((line) =>
+          JUMP_INPUT.test(line) && (!line.includes(', Value: ') || line.trimEnd().endsWith(`, Value: ${title}`))
+        )
+        if (latest.ok && openPicker) {
+          await run(['computer', 'press-key', ...window, '--key', 'Escape'], 2500)
+        }
+      }
     }
-    return { ok: true, parsed: null }
   }
 
   return {
-    getWarnings(): string[] { return [...warnings] },
-    hasCompleteSessionList(): boolean { return catalogComplete },
-
-    async getSessionLocation(sessionId: string): Promise<SessionLocation> {
-      const res = await run(['agent', 'show', '--id', formatSessionRef(sessionId), '--json'], 3000)
-      const result = res.result
-      if (!res.ok || !result || typeof result !== 'object') return 'unknown'
-      if (!('orcaSessionId' in result) || typeof result.orcaSessionId !== 'string' ||
-          bareSessionId(result.orcaSessionId) !== bareSessionId(sessionId) ||
-          !('places' in result) || !Array.isArray(result.places)) return 'unknown'
-
-      // The host still knows the session, but its exact ID no longer has an attached place.
-      if (result.places.length === 0) return 'closed'
-      const hasPane = result.places.some((place: unknown) =>
-        place && typeof place === 'object' && 'paneKey' in place &&
-        typeof place.paneKey === 'string' && place.paneKey.length > 0
-      )
-      return hasPane ? 'located' : 'unknown'
-    },
-
-    async focusChatSession(session: LiveSession): Promise<{ ok: boolean; error?: string }> {
-      if (session.kind !== 'chat') return { ok: false, error: '该会话不是原生聊天' }
-      if (session.botName) return this.focusBotChat(session.botName, session.id)
-      if (!session.worktreeId) return { ok: false, error: '缺少目标工作区编号，请手动打开对话' }
-      const selector = /^(?:folder:|id:|identity:|name:|path:)/.test(session.worktreeId)
-        ? session.worktreeId : `id:${session.worktreeId}`
-      const activated = await run(['worktree', 'activate', '--worktree', selector, '--json'])
-      if (!activated.ok) return { ok: false, error: activated.error || '无法切换目标工作区' }
-      const focused = await tryClickNativeChat(session.title, { session, initialDelayMs: 180 })
-      return focused.ok ? { ok: true } : { ok: false, error: `已打开工作区「${session.workspace}」；${focused.error || '请手动选择目标对话'}` }
-    },
-
-    async listSessions(): Promise<LiveSession[]> {
-      warnings = []
-      catalogComplete = false
-      const [listRes, psRes, inboxResInitial, workers, runs] = await Promise.all([
+    async scan(previous = []): Promise<SessionCatalog> {
+      const [agents, ps, initialInbox, workerPages, runPages] = await Promise.all([
         run(['agent', 'list', '--json']),
         run(['worktree', 'ps', '--limit', '10000', '--json']),
         run(['orchestration', 'inbox', '--limit', '1000', '--full', '--json']),
-        readPaged(['orchestration', 'worker-list'], 'workers', '编排工作者'),
-        readPaged(['orchestration', 'run-list'], 'runs', '编排任务')
+        readPaged('worker-list', 'workers'),
+        readPaged('run-list', 'runs')
       ])
-      if (!listRes.ok) throw new Error(listRes.error || '读取对话列表失败')
-      if (!psRes.ok) throw new Error(psRes.error || '读取后台子任务状态失败')
+      const agentResult = row(agents.result)
+      const psResult = row(ps.result)
+      if (!agents.ok || !Array.isArray(agentResult.agents)) {
+        catalogComplete = false
+        throw new Error('读取 Orca 会话列表失败，已保留上次状态')
+      }
+      let inbox = initialInbox
+      const inboxLimit = inbox.ok ? 1000 : 100
+      if (!inbox.ok) inbox = await run(['orchestration', 'inbox', '--limit', '100', '--full', '--json'])
+      const inboxResult = row(inbox.result)
+      const statuses = new Map<Source, Coverage>([
+        ['agents', coverageOf(agentResult)],
+        ['worktrees', ps.ok && Array.isArray(psResult.worktrees) ? coverageOf(psResult) : 'unavailable'],
+        ['workers', workerPages.coverage],
+        ['runs', runPages.coverage],
+        ['inbox', inbox.ok && Array.isArray(inboxResult.messages)
+          ? coverageOf(inboxResult, inboxLimit < 1000 || rows(inboxResult.messages).length >= inboxLimit)
+          : 'unavailable']
+      ])
+      const warnings = [...statuses].flatMap(([source, status]) =>
+        status === 'complete' ? [] : [`${{ agents: '会话', worktrees: '工作区', workers: '编排工作者', runs: '编排运行', inbox: '编排消息' }[source]}覆盖不全`])
+      const coverage = new Map<string, Map<Source, Coverage>>()
+      for (const [source, facts] of [['agents', agentResult], ['worktrees', psResult]] as const) {
+        const scope = row(facts.hostScope)
+        const ids = Array.isArray(scope.hostIds) ? scope.hostIds.map(str).filter(Boolean) : ['local']
+        const omitted = Array.isArray(scope.omittedHostIds) ? scope.omittedHostIds.map(str).filter(Boolean) : []
+        for (const [host, status] of [
+          ...ids.map((id) => [id, statuses.get(source) ?? 'unavailable'] as const),
+          ...omitted.map((id) => [id, 'unavailable'] as const)
+        ]) {
+          const known = coverage.get(host) ?? new Map<Source, Coverage>()
+          known.set(source, status)
+          coverage.set(host, known)
+        }
+      }
+      const notObserved = [...coverage].filter(([, sources]) =>
+        sources.get('agents') === 'unavailable' || sources.get('worktrees') === 'unavailable').length
+      if (notObserved) warnings.push(`${notObserved} 个主机的会话或工作区未被本次同步覆盖`)
+      const local = coverage.get('local') ?? new Map<Source, Coverage>()
+      for (const [source, status] of statuses) if (source !== 'agents' && source !== 'worktrees') local.set(source, status)
+      coverage.set('local', local)
+      const worktrees = rows(psResult.worktrees)
+      const workspaceRows = new Map<string, JsonRow>()
+      const agentsById = new Map<string, { worker: JsonRow; worktree: JsonRow }[]>()
+      const paneIds = new Map<string, string[]>()
+      function registerPane(host: string, pane: string, id: string) {
+        if (!pane) return
+        const key = sessionKey(host, pane)
+        const ids = paneIds.get(key) ?? []
+        ids.push(id)
+        paneIds.set(key, ids)
+      }
+      for (const worktree of worktrees) {
+        const host = str(worktree.hostId) || 'local'
+        workspaceRows.set(sessionKey(host, str(worktree.worktreeId)), worktree)
+        for (const worker of rows(worktree.agents)) {
+          const sourceId = str(worker.orcaSessionId)
+          if (!sourceId) continue
+          const id = sessionKey(host, formatSessionRef(sourceId))
+          const locations = agentsById.get(id) ?? []
+          locations.push({ worker, worktree })
+          agentsById.set(id, locations)
+          registerPane(host, str(worker.paneKey), id)
+        }
+      }
+      const sessions = new Map<string, LiveSession>()
+      const anonymousChildren = new Map<string, number>()
+      for (const agent of rows(agentResult.agents)) {
+        if (!str(agent.orcaSessionId)) continue
+        const nativeSessionId = formatSessionRef(str(agent.orcaSessionId))
+        const hostId = str(agent.hostId) || 'local'
+        const id = sessionKey(hostId, nativeSessionId)
+        const paneKey = str(agent.paneKey)
+        registerPane(hostId, paneKey, id)
+        const existing = sessions.get(id)
+        if (existing && paneKey) existing.places?.push(paneKey)
+        if (existing && (existing.updatedAt > epoch(agent.updatedAt) ||
+          (existing.updatedAt === epoch(agent.updatedAt) && existing.paneKey <= paneKey))) continue
+        const locations = agentsById.get(id) ?? []
+        const match = locations.find((record) => record.worker.paneKey === paneKey) ??
+          (locations.length === 1 ? locations[0] : undefined)
+        const psAgent = match?.worker ?? {}
+        const worktreeId = str(agent.worktreeId) || str(match?.worktree.worktreeId)
+        const repo = str(agent.repo) || str(match?.worktree.repo)
+        const workspace = str(agent.workspace) || str(match?.worktree.displayName) || '未分组工作区'
+        const botName = str(match?.worktree.bot) || (repo === 'Bots' ? workspace : '')
+        const kids = rows(psAgent.children).filter((kid) => !['completed', 'exited', 'stopped'].includes(str(kid.membership)) &&
+          /^(working|running|queued|starting|blocked|waiting|pending|active)$/.test(str(kid.state)))
+        const named = new Set<string>()
+        let anonymous = false
+        for (const child of kids) {
+          const childId = str(child.orcaSessionId)
+          const childPane = str(child.paneKey)
+          if ((childId && agentsById.has(sessionKey(hostId, formatSessionRef(childId)))) ||
+              (childPane && paneIds.has(sessionKey(hostId, childPane)))) continue
+          const identity = str(child.id) || childPane || childId
+          if (identity) named.add(identity)
+          else anonymous = true
+        }
+        anonymousChildren.set(id, named.size + Number(anonymous))
+        sessions.set(id, {
+          id, nativeSessionId, hostId, paneKey, worktreeId, repo, workspace,
+          places: [...new Set([...(existing?.places ?? []), ...(paneKey ? [paneKey] : [])])],
+          kind: agent.kind === 'terminal' ? 'terminal' : 'chat',
+          agent: str(agent.agent) || 'agent', botName: botName || undefined,
+          title: str(agent.title).trim() || workspace, activityTitle: str(row(psAgent.activity).title),
+          lastAssistantMessage: str(agent.lastAssistantMessage).trim(),
+          rawState: normalizeState(agent.state), updatedAt: epoch(agent.updatedAt),
+          stateStartedAt: epoch(psAgent.stateStartedAt), prompt: str(psAgent.prompt),
+          scope: JSON.stringify([id, worktreeId, epoch(match?.worktree.createdAt)]),
+          availability: !paneKey ? 'unknown' : agent.sleeping === true || agent.state === 'sleeping' ? 'background' : 'open'
+        })
+      }
+      const ownersById = new Map<string, WorkerOwner[]>()
+      const owners = workerOwners(workerPages.data)
+      for (const owner of owners) {
+        const list = ownersById.get(owner.id) ?? []
+        if (!list.some((item) => item.dispatch === owner.dispatch)) list.push(owner)
+        ownersById.set(owner.id, list)
+      }
+      const currentOwners = new Map<string, WorkerOwner>()
+      const released = new Map<string, string>()
+      for (const [id, list] of ownersById) {
+        const active = list.filter((owner) => !owner.released)
+        const [owner] = active.length ? active : list
+        if (active.length > 1 || (!active.length && list.length > 1)) continue
+        currentOwners.set(id, owner)
+        if (owner.released && workerPages.coverage === 'complete') released.set(id, dispatchScope(owner))
+      }
 
-      const listResult = (listRes.result || {}) as Record<string, unknown>
-      const psResult = (psRes.result || {}) as Record<string, unknown>
-      if (!Array.isArray(listResult.agents) || !Array.isArray(psResult.worktrees)) {
-        throw new Error('Orca 会话或工作区返回格式不完整，已保留上次状态')
+      const edges: ParentEdge[] = []
+      function addEdge(child: LiveSession, parent: string, evidence: ParentEdge['evidence'], sourceId: string) {
+        if (!child.scope) return
+        child.delegated = true
+        edges.push({ child: child.id, parent, evidence, scope: child.scope, sourceId })
       }
-      if (listResult.truncated) warn('会话列表已截断：部分工作区未被读取，看板数量与归属可能不完整')
-      if (psResult.truncated) warn('工作区状态列表已截断：子任务关系可能不完整')
-      checkPartialHosts(listResult, '会话列表')
-      checkPartialHosts(psResult, '工作区状态')
-      // Inbox has no pagination API. A full page is only a bounded history window, never proof of completeness.
-      let inboxLimit = 1000
-      let inboxRes = inboxResInitial
-      if (!inboxRes.ok && !(inboxRes.error || '').includes('Unknown command')) {
-        inboxLimit = 100
-        inboxRes = await run(['orchestration', 'inbox', '--limit', String(inboxLimit), '--full', '--json'])
-        warn('编排消息读取已降级为最近 100 条，归属判断可能不完整')
-      }
-      if (!inboxRes.ok) warn(`编排消息读取失败：${inboxRes.error || '未知错误'}；无法确认的会话将保留待审查`)
-      const inboxResult = (inboxRes.result || {}) as Record<string, unknown>
-      if (inboxRes.ok && !Array.isArray(inboxResult.messages)) warn('编排消息返回格式不完整，归属判断可能不完整')
-      if (inboxRes.ok && (inboxResult.truncated || (Array.isArray(inboxResult.messages) && inboxResult.messages.length >= inboxLimit))) {
-        warn(`编排消息已达到 ${inboxLimit} 条读取上限；宿主不提供分页，较旧关系可能缺失`)
-      }
-      checkPartialHosts(inboxResult, '编排消息')
 
-      const rows = ((listRes.result as { agents?: RawAgentRow[] } | null)?.agents ?? []) as RawAgentRow[]
-      const sessions: LiveSession[] = []
-      const liveIds = new Set<string>()
-      for (const row of rows) {
-        if (!row.orcaSessionId) continue
-        const updatedAt = typeof row.updatedAt === 'number' && Number.isFinite(row.updatedAt) ? row.updatedAt : 0
-        liveIds.add(bareSessionId(row.orcaSessionId))
-        sessions.push({
-          id: row.orcaSessionId,
-          kind: row.kind === 'terminal' ? 'terminal' : 'chat',
-          agent: row.agent || 'agent',
-          rawState: normalizeState(row.state),
-          worktreeId: row.worktreeId || '',
-          workspace: row.workspace || '未分组工作区',
-          repo: row.repo || '',
-          paneKey: row.paneKey || '',
-          title: (row.title || '').trim() || row.workspace || '未命名对话',
-          lastAssistantMessage: (row.lastAssistantMessage || '').trim(),
-          updatedAt,
-          activeChildCount: 0,
-          hasLiveParent: false
+      const byHandle = new Map<string, string[]>()
+      function indexHandle(host: string, handle: string, id: string) {
+        if (!handle) return
+        const key = sessionKey(host, handle.toLowerCase())
+        const ids = byHandle.get(key) ?? []
+        ids.push(id)
+        byHandle.set(key, ids)
+      }
+      for (const owner of currentOwners.values()) {
+        indexHandle(owner.host, owner.handle, owner.id)
+        indexHandle(owner.host, `dispatch:${owner.dispatch}`, owner.id)
+      }
+      function fromHandle(host: string, handle: string): string | undefined {
+        if (/^(?:chat:)?orca_session_id:[a-f0-9-]+$/i.test(handle)) {
+          return sessionKey(host, formatSessionRef(handle))
+        }
+        return unique(byHandle.get(sessionKey(host, handle.toLowerCase())) ?? [])
+      }
+      function fromPane(host: string, pane: string): string | undefined {
+        const byPane = paneIds.get(sessionKey(host, pane))
+        if (byPane) return unique(byPane)
+        const bare = extractSessionIdFromPaneKey(pane)
+        return bare ? sessionKey(host, formatSessionRef(bare)) : undefined
+      }
+
+      for (const session of sessions.values()) {
+        const host = session.hostId || 'local'
+        const owner = currentOwners.get(session.id)
+        const locations = agentsById.get(session.id) ?? []
+        session.activeChildCount = anonymousChildren.get(session.id) ?? 0
+        if (ownersById.has(session.id) || /^You are working inside Orca, a multi-agent IDE\./.test(session.prompt || '')) {
+          session.delegated = true
+        }
+        if (owner) {
+          session.dispatchId = owner.dispatch
+          session.scope = dispatchScope(owner)
+          session.queued = /^(queued|pending|starting)$/.test(owner.state)
+          if (session.rawState === 'unknown' && owner.state === 'completed') session.rawState = 'done'
+          // A currently live pane wins over any historical contradictory release row.
+          if (released.has(session.id) && !session.paneKey) session.availability = 'released'
+        }
+        for (const { worker } of locations) {
+          const parentPane = str(worker.parentPaneKey)
+          if (!parentPane) continue
+          session.delegated = true
+          const parent = fromPane(host, parentPane)
+          if (parent) addEdge(session, parent, 'parent-pane', parentPane)
+        }
+        if (owner && !owner.released && host === 'local') {
+          const coordinator = unique(runPages.data.filter((run) => run.id === owner.run)
+            .map((run) => fromHandle(host, str(run.coordinator_handle))).filter((id): id is string => Boolean(id)))
+          if (coordinator) addEdge(session, coordinator, 'run-coordinator', owner.run)
+        }
+      }
+
+      const prior = new Map(previous.map((record) => [record.session.id, record]))
+      const mail = inboxMessages(inboxResult)
+      const delegatedMailById = new Map(mail.filter((message) => DIRECT_MAIL.has(message.type)).map((message) => [message.id, message]))
+      const possibleMail = [...delegatedMailById.values()]
+      const tasksByRun = new Map<string, Promise<JsonRow[]>>()
+      async function tasks(owner: WorkerOwner) {
+        const key = sessionKey(owner.host, owner.run)
+        const pending = tasksByRun.get(key)
+        if (pending) return pending
+        const fetch = run(['orchestration', 'task-list', '--run', owner.run, '--full', '--json', ...onHost(owner.host)], 5000)
+          .then((reply) => reply.ok ? rows(row(reply.result).tasks) : [])
+        tasksByRun.set(key, fetch)
+        return fetch
+      }
+
+      async function probeDispatch(session: LiveSession, owner: WorkerOwner, key: string) {
+        const [result, entries, taskList] = await Promise.all([
+          run(['orchestration', 'worker-show', '--dispatch', owner.dispatch, '--full', '--json', ...onHost(owner.host)], 5000),
+          history(session),
+          tasks(owner)
+        ])
+        if (!result.ok) return
+        const detail = row(result.result)
+        const dispatch = row(detail.dispatch)
+        const resource = row(detail.terminalResource)
+        const pane = str(dispatch.assigneePaneKey)
+        if (dispatch.id !== owner.dispatch || dispatch.taskId !== owner.task || dispatch.runId !== owner.run ||
+            dispatch.assigneeHandle !== owner.handle || dispatch.processIncarnation !== owner.incarnation ||
+            resource.ownerDispatchId !== owner.dispatch || resource.endpointIncarnation !== owner.incarnation ||
+            fromPane(owner.host, pane) !== session.id || !epoch(dispatch.dispatchedAt) ||
+            (session.updatedAt > 0 && session.updatedAt < epoch(dispatch.dispatchedAt))) return
+        const creator = fromHandle(owner.host, `dispatch:${str(dispatch.creatorDispatchId)}`)
+        const spec = unique(taskList.filter((task) => task.id === owner.task && typeof task.spec === 'string' &&
+          (!task.run_id || task.run_id === owner.run) && (!task.dispatch_id || task.dispatch_id === owner.dispatch))
+          .map((task) => str(task.spec)))
+        const userEntries = entries.filter((item) => item.kind === 'message' && item.role === 'user')
+        const latest = userEntries.at(-1)
+        const text = str(latest?.text)
+        const briefs = spec ? userEntries.flatMap((entry) => {
+          const brief = verifyDispatchInput(str(entry.text), spec, nativeId(session), owner.dispatch, owner.task)
+          return brief ? [{ entry, brief }] : []
+        }) : []
+        const summary = `You are working inside Orca, a multi-agent IDE. Your task ID is: ${owner.task} === TASK === ${spec ?? ''}`
+        const preview = session.prompt || ''
+        const verified = briefs.length === 1 && briefs[0].entry === latest &&
+          (inputMatchesPreview(text, preview) || inputMatchesPreview(summary, preview)) &&
+          (!epoch(dispatch.completedAt) || session.updatedAt <= epoch(dispatch.completedAt) + 30_000)
+        const startedAt = epoch(latest?.createdAt) || epoch(latest?.timestamp)
+        const independentlyStarted = !verified && epoch(dispatch.completedAt) > 0 &&
+          startedAt > epoch(dispatch.completedAt) && inputMatchesPreview(text, session.prompt || '') &&
+          !parseInterAgentPrompt(text) && !text.includes('=== TASK ===')
+        if (creator || verified || independentlyStarted) {
+          inputProofs.set(session.id, {
+            key,
+            coordinator: creator || (verified ? fromHandle(owner.host, briefs[0].brief.coordinator) ?? '' : ''),
+            verified, independent: independentlyStarted,
+            revision: startedAt ? hashText(JSON.stringify([startedAt, text])) : undefined
+          })
+        }
+      }
+
+      const pending: (() => Promise<void>)[] = []
+      const botHomes = new Map<string, Promise<string | undefined>>()
+      async function resolveMailHandle(host: string, handle: string): Promise<string | undefined> {
+        const runMatch = handle.match(/^run:(run_[a-z0-9_-]+)$/i)
+        if (runMatch && host === 'local') {
+          const coordinator = unique(runPages.data.filter((item) => item.id === runMatch[1])
+            .map((item) => str(item.coordinator_handle)).filter(Boolean))
+          if (!coordinator || /^run:/i.test(coordinator)) return undefined
+          return resolveMailHandle(host, coordinator)
+        }
+        if (!/^bot:/i.test(handle)) return fromHandle(host, handle)
+        const bot = handle.slice(4)
+        const key = sessionKey(host, bot.toLowerCase())
+        const existing = botHomes.get(key)
+        if (existing) return existing
+        const loading = run(['bot', 'chats', `--bot=${bot}`, '--all', '--json', ...onHost(host)], 5000).then((result) => {
+          const home = result.ok ? unique(rows(row(result.result).chats)
+            .filter((chat) => chat.home === true && chat.closed === false)
+            .map((chat) => str(chat.id) || str(chat.chatId)).filter(Boolean)) : undefined
+          return home ? sessionKey(host, formatSessionRef(home)) : undefined
+        })
+        botHomes.set(key, loading)
+        return loading
+      }
+
+      const alreadyAssigned = new Set(edges.map((edge) => edge.child))
+      const independentTurns = new Map<string, string>()
+      for (const session of sessions.values()) {
+        const owner = currentOwners.get(session.id)
+        if (!owner || owner.released || owner.host !== 'local' || alreadyAssigned.has(session.id)) continue
+        const handle = unique(runPages.data.filter((item) => item.id === owner.run)
+          .map((item) => str(item.coordinator_handle)).filter(Boolean))
+        if (handle && /^bot:/i.test(handle)) {
+          pending.push(async () => {
+            const coordinator = await resolveMailHandle(owner.host, handle)
+            if (coordinator) addEdge(session, coordinator, 'run-coordinator', owner.run)
+          })
+        }
+      }
+      for (const s of sessions.values()) {
+        const owner = currentOwners.get(s.id)
+        const host = s.hostId || 'local'
+        const prompt = s.prompt || ''
+        const envelope = parseInterAgentPrompt(prompt)
+        const key = JSON.stringify([s.scope, s.paneKey, s.stateStartedAt, hashText(prompt)])
+        if (owner && !owner.released && inputProofs.get(s.id)?.key !== key) {
+          pending.push(() => probeDispatch(s, owner, key))
+        }
+        const old = prior.get(s.id)
+        if (!owner && !envelope && old?.edge?.evidence === 'addressed-mail' &&
+            old.session.rawState === 'done' && s.rawState === 'working' &&
+            s.stateStartedAt && s.stateStartedAt > old.session.updatedAt && prompt) {
+          pending.push(async () => {
+            const entries = (await history(s)).filter((item) => item.kind === 'message' && item.role === 'user')
+            const body = str(entries.at(-1)?.text)
+            const knownDelivery = entries.slice(0, -1).some((entry) =>
+              parseInterAgentPrompt(str(entry.text))?.replyMessageId === old.edge?.sourceId)
+            if (knownDelivery && inputMatchesPreview(body, prompt) && !parseInterAgentPrompt(body) &&
+                !body.includes('=== TASK ===') && (entries.at(-1)?.source === 'human' || old.humanReplyAt)) {
+              independentTurns.set(s.id, hashText(JSON.stringify([s.stateStartedAt, body])))
+            }
+          })
+        }
+        if (!envelope || !DIRECT_MAIL.has(envelope.mailType) || alreadyAssigned.has(s.id) ||
+            mailProofs.get(s.id)?.key === key || (old?.humanReplyAt && !old.edge)) continue
+        pending.push(async () => {
+          const transcript = await history(s)
+          const user = transcript.filter((item) => item.kind === 'message' && item.role === 'user')
+          const previousUser = user.at(-2)
+          const latestUser = user.at(-1)
+          const previousText = str(previousUser?.text)
+          if (previousUser && latestUser && previousText && !parseInterAgentPrompt(previousText) &&
+              !previousText.startsWith('You are working inside Orca, a multi-agent IDE.') &&
+              !transcript.slice(transcript.indexOf(previousUser) + 1, transcript.indexOf(latestUser))
+                .some((item) => item.kind === 'message' && item.role === 'assistant' && str(item.text).trim())) return
+          const input = str(latestUser?.text)
+          if (!inputMatchesPreview(input, prompt)) return
+          const full = parseInterAgentPrompt(input)
+          if (!full) return
+          const message = full.replyMessageId ? delegatedMailById.get(full.replyMessageId) : undefined
+          const identifiesSender = (m: RawInboxMessage) => {
+            const sender = m.from_handle.toLowerCase()
+            const envelope = full.fromHandleRaw.toLowerCase()
+            const parenthesis = envelope.match(/\(([^()]*)\)\s*$/)?.[1]?.trim()
+            return Boolean(sender && (envelope === sender || parenthesis === sender))
+          }
+          let candidates = message ? [message] : full.replyMessageId ? [] :
+            possibleMail.filter((m) => m.type === full.mailType && identifiesSender(m))
+          if (!candidates.length && statuses.get('inbox') !== 'complete') {
+            const runHandle = full.fromHandleRaw.match(/\brun:(run_[a-z0-9_]+)/i)?.[1]
+            const target = runHandle ? ['--run', runHandle] : ['--terminal', nativeId(s)]
+            const recovered = await run(['orchestration', 'inbox', ...target, '--full', '--limit', '100', '--json', ...onHost(host)], 5000)
+            if (recovered.ok) candidates = inboxMessages(row(recovered.result)).filter((m) =>
+              m.type === full.mailType && Boolean(full.replyMessageId) && m.id === full.replyMessageId)
+          }
+          const verified = new Map<string, string>()
+          for (const m of candidates) {
+            const delivered = epoch(m.delivered_at)
+            const latest = user.at(-1)
+            const started = epoch(latest?.createdAt) || epoch(latest?.timestamp) || s.stateStartedAt || 0
+            if (!delivered || !started || Math.abs(started - delivered) > 5000 ||
+                m.type !== full.mailType || !identifiesSender(m) || !matchesInboxBody(full, m) ||
+                user.filter((entry) => str(entry.text).trim() === input.trim()).length !== 1) continue
+            if (owner && m.run_id !== owner.run) continue
+            const [recipient, sender] = await Promise.all([
+              resolveMailHandle(host, m.to_handle), resolveMailHandle(host, m.from_handle)
+            ])
+            const senderPane = fromPane(host, m.sender_pane_key)
+            if (recipient !== s.id || !sender || sender === recipient || (senderPane && senderPane !== sender)) continue
+            // A question alone cannot decide which end is the parent of a previously assigned coordinator.
+            if (m.type === 'question' && (!senderPane || senderPane !== sender ||
+                ownersById.has(sender) || edges.some((edge) => edge.child === sender))) continue
+            verified.set(m.id, sender)
+          }
+          if (verified.size !== 1 || !s.scope) return
+          for (const [id, parent] of verified) mailProofs.set(s.id, { key, parent, message: id })
         })
       }
 
-      lastSessions = sessions
-      catalogComplete = !listResult.truncated && !hasItems(listResult.partialHostErrors) && !hasItems(listResult.hostErrors)
-
-      // Prune stale cache entries for closed sessions.
-      for (const cachedId of launchPromptCache.keys()) {
-        if (!liveIds.has(cachedId)) launchPromptCache.delete(cachedId)
+      if (pending.length) {
+        const count = Math.min(pending.length, 8)
+        const selected = Array.from({ length: count }, (_, index) => pending[(probeOffset + index) % pending.length])
+        probeOffset = (probeOffset + count) % pending.length
+        for (let i = 0; i < selected.length; i += 4) await Promise.all(selected.slice(i, i + 4).map((probe) => probe()))
       }
 
-      const worktrees = ((psRes.result as { worktrees?: RawPsWorktree[] } | null)?.worktrees ?? []) as RawPsWorktree[]
-      const inboxMessages = (inboxRes.ok && Array.isArray(inboxResult.messages) ? inboxResult.messages : []) as RawInboxMessage[]
-
-      // First pass enrichment to identify which active/recent non-Bot chats need a one-time full launch prompt probe.
-      const nowMs = Date.now()
-      const initialEnriched = applyWorktreeHierarchy(sessions, worktrees, inboxMessages, nowMs, workers as RawWorkerRow[], runs as RawRunRow[])
-      const launchDelegations = new Map<string, ParsedDelegatedLaunchPrompt>()
-      const probeQueue: { sid: string; sessionId: string; prompt: string; promptKey: string }[] = []
-
-      for (const s of initialEnriched) {
-        const sid = bareSessionId(s.id)
-        if (s.kind !== 'chat' || s.botName || s.promptMailType || s.isDispatchedWorkerPrompt || s.isSupervisedWorker) {
-          continue
-        }
-        const prompt = (s.prompt || '').trim()
-        if (!prompt || s.isAgentLaunchedDelegation) continue
-        const promptKey = normalizeWhitespace(prompt)
-        const cached = launchPromptCache.get(sid)
-        if (cached && cached.promptKey === promptKey) {
-          if (cached.parsed) launchDelegations.set(sid, cached.parsed)
-          continue
-        }
-        const isActiveOrRecent =
-          s.rawState === 'working' || (s.updatedAt > 0 && nowMs - s.updatedAt <= LAUNCH_PROBE_RECENT_WINDOW_MS)
-        if (isActiveOrRecent && probeQueue.length < MAX_LAUNCH_PROBES_PER_POLL) {
-          probeQueue.push({ sid, sessionId: s.id, prompt, promptKey })
-        }
-      }
-
-      if (probeQueue.length > 0) {
-        const probed = await Promise.all(
-          probeQueue.map(async (item) => ({
-            ...item,
-            outcome: await probeLaunchDelegation(item.sessionId, item.prompt)
-          }))
-        )
-        for (const res of probed) {
-          if (res.outcome.ok) {
-            launchPromptCache.set(res.sid, { promptKey: res.promptKey, parsed: res.outcome.parsed })
+      for (const s of sessions.values()) {
+        const scope = s.scope
+        const key = JSON.stringify([scope, s.paneKey, s.stateStartedAt, hashText(s.prompt || '')])
+        const proof = inputProofs.get(s.id)
+        if (proof && proof.key === key) {
+          s.verifiedDelegatedInput = proof.verified
+          s.inputRevision = proof.revision
+          if (proof.independent) {
+            s.verifiedIndependentInput = true
+            s.delegated = false
+            s.scope = `human:${proof.revision}`
+          } else if (proof.coordinator) {
+            addEdge(s, proof.coordinator, 'assigned-delegator', s.dispatchId || '')
           }
-          if (res.outcome.parsed) launchDelegations.set(res.sid, res.outcome.parsed)
+        }
+        const mailProof = mailProofs.get(s.id)
+        const independent = independentTurns.get(s.id)
+        if (independent) {
+          s.scope = `human:${independent}`
+          s.verifiedIndependentInput = true
+          s.inputRevision = independent
+        }
+        if (mailProof?.key === key && scope && !alreadyAssigned.has(s.id)) {
+          if (!s.dispatchId) s.scope = JSON.stringify([scope, mailProof.message])
+          s.verifiedDelegatedInput = true
+          s.inputRevision = mailProof.message
+          addEdge(s, mailProof.parent, 'addressed-mail', mailProof.message)
         }
       }
-
-      if (launchDelegations.size === 0) {
-        return initialEnriched
+      for (const proofs of [inputProofs, mailProofs]) {
+        for (const id of proofs.keys()) if (!sessions.has(id)) proofs.delete(id)
       }
-      return applyWorktreeHierarchy(sessions, worktrees, inboxMessages, nowMs, workers as RawWorkerRow[], runs as RawRunRow[], launchDelegations)
+      lastSessions = [...sessions.values()]
+      catalogComplete = statuses.get('agents') === 'complete'
+      const active = worktrees.filter((worktree) =>
+        worktree.isActive === true && (str(worktree.hostId) || 'local') === 'local')
+      return {
+        sessions: lastSessions, edges, released, warnings,
+        coverage,
+        activeWorktreeId: unique(active.map((worktree) => str(worktree.worktreeId))) || null,
+        canCheckClosure(session) {
+          const workspace = workspaceRows.get(sessionKey(session.hostId || 'local', session.worktreeId))
+          // A missing terminal can still be asleep. Only an active workspace supplies a
+          // safe closure check for terminals; Bot and chat checks still need an exact ID.
+          return Boolean(catalogComplete && statuses.get('worktrees') === 'complete' &&
+            (session.hostId || 'local') === 'local' && workspace && workspace.isArchived !== true &&
+            workspace.status !== 'sleeping' && session.availability !== 'background' &&
+            (session.kind === 'chat' || workspace.isActive === true))
+        }
+      }
     },
 
-    async focusBotChat(botName: string, sessionId: string): Promise<{ ok: boolean; error?: string }> {
-      const bot = botName.trim()
-      const bareId = sessionId.replace(/^chat:/, '').replace(/^orca_session_id:/, '').trim()
-      if (!bot || !bareId) return { ok: false, error: '缺少 bot 名称或会话编号' }
-      const res = await run(
-        ['bot', 'chats', 'open', `--chat=${bareId}`, `--bot=${bot}`, '--focus', '--json'],
-        10000,
-        tmpdir()
-      )
-      if (!res.ok) {
-        return { ok: false, error: res.error || '打开 bot 对话失败' }
-      }
-      const focused = (res.result as { focused?: boolean } | null)?.focused
-      if (focused === false) {
-        return { ok: false, error: 'bot 对话已打开但未获得焦点' }
-      }
-      return { ok: true }
+    async getSessionLocation(session) {
+      const res = await run(['agent', 'show', '--id', nativeId(session), '--json', ...onHost(session.hostId)], 3000)
+      const data = row(res.result)
+      if (!res.ok || formatSessionRef(str(data.orcaSessionId)) !== nativeId(session) || !Array.isArray(data.places)) return 'unknown'
+      if (data.places.length === 0 && data.sleeping !== true && data.state !== 'sleeping') return 'closed'
+      return rows(data.places).some((place) => str(place.paneKey) &&
+        str(place.worktreeId) === session.worktreeId &&
+        (str(place.hostId) || 'local') === (session.hostId || 'local')) ? 'located' : 'unknown'
     },
 
-    async focusNativeChatTab(
-      title: string,
-      options?: FocusNativeChatOptions
-    ): Promise<{ ok: boolean; via?: 'tab' | 'sidebar'; error?: string }> {
-      return tryClickNativeChat(title, options)
-    },
-
-    async focusSession(session: LiveSession): Promise<{ ok: boolean; message?: string }> {
-      if (session.kind === 'chat') {
-        const focused = await this.focusChatSession!(session)
-        return { ok: focused.ok, ...(focused.error ? { message: focused.error } : {}) }
+    async selectNativeChat(session, current) {
+      const titles = [...new Set([session.title, session.activityTitle || ''])].filter((title) => uniqueChatTitle(session, title))
+      if (!titles.length || !current()) return false
+      const args = ['--app', ORCA_BUNDLE_ID, '--session', `review-board-${session.id}`, '--no-screenshot', '--json']
+      for (const title of titles) {
+        const snap = await run(['computer', 'get-app-state', ...args, `--query=${title}`], 3500)
+        const { tree, windowId } = computerSnapshot(snap.result)
+        const [tab] = findChatElementsInTree(tree, title, lastSessions.flatMap((s) => [s.title, s.activityTitle || '']).filter(Boolean))
+        if (!current()) return false
+        if (!snap.ok || !tab || !windowId) continue
+        const clicked = await run(['computer', 'click', ...args, '--window-id', String(windowId),
+          '--element-index', String(tab.index)], 3500)
+        if (clicked.ok) return true
       }
-      const list = await run(['terminal', 'list', '--json'])
-      const terminals = (list.result as { terminals?: RawTerminalRow[] } | undefined)?.terminals
-      const terminal = list.ok && Array.isArray(terminals) ? terminals.find((row) =>
-        row.connected === true && row.ptyId && row.worktreeId === session.worktreeId &&
-        row.tabId && row.leafId && `${row.tabId}:${row.leafId}` === session.paneKey
-      ) : undefined
-      if (!terminal?.handle) return { ok: false, message: '找不到仍连接的终端标签，请在原工作区确认' }
-      const focused = await run(['terminal', 'switch', '--terminal', terminal.handle, '--json'])
-      return focused.ok ? { ok: true } : { ok: false, message: focused.error || '无法切换到原终端标签' }
+      return current() && focusThroughJumpPalette(session, current)
     },
 
-    async sendReply(session: LiveSession, text: string): Promise<{ ok: boolean; message?: string }> {
+    async focusBotChat(session, current) {
+      if (!session.botName || !current()) return { ok: false }
+      const res = await run(['bot', 'chats', 'open', `--bot=${session.botName}`, `--chat=${bareSessionId(nativeId(session))}`,
+        '--focus', '--json', ...onHost(session.hostId)], 10000)
+      const result = row(res.result)
+      const returnedId = str(result.id) || str(result.chatId) || str(row(result.chat).id)
+      return res.ok && result.focused === true && (!returnedId || formatSessionRef(returnedId) === nativeId(session))
+        ? { ok: true } : { ok: false, message: 'Orca 未确认 Bot 对话获得焦点' }
+    },
+
+    async focusSession(session, current) {
+      if (session.kind !== 'terminal' || !session.worktreeId || !current()) return { ok: false }
+      const environment = onHost(session.hostId)
+      const selector = /^(?:folder:|id:|identity:)/.test(session.worktreeId) ? session.worktreeId : `id:${session.worktreeId}`
+      const res = await run(['terminal', 'list', '--worktree', selector, '--json', ...environment])
+      const terminals = rows(row(res.result).terminals)
+      const matches = terminals.filter((item) => item.connected === true && str(item.ptyId) &&
+        item.worktreeId === session.worktreeId && str(item.tabId) && str(item.leafId) &&
+        `${item.tabId}:${item.leafId}` === session.paneKey && str(item.handle))
+      if (!res.ok || !current() || matches.length !== 1) return { ok: false, message: '无法唯一定位已连接的终端' }
+      const [terminal] = matches
+      const switched = await run(['terminal', 'switch', '--terminal', str(terminal.handle), '--json', ...environment])
+      const focus = row(row(switched.result).focus)
+      const split = terminals.some((item) => item.tabId === terminal.tabId && item.leafId !== terminal.leafId)
+      return switched.ok && focus.navigated === true && focus.handle === terminal.handle && focus.tabId === terminal.tabId &&
+        (!split || focus.activeLeafId === terminal.leafId)
+        ? { ok: true } : { ok: false, message: 'Orca 未确认目标终端窗格，请在原工作区查看' }
+    },
+
+    async sendReply(session, text) {
       const body = text.trim()
       if (!body) return { ok: false, message: '请输入回复内容' }
-      if (session.kind !== 'chat') {
-        return { ok: false, message: '终端类智能体请点击「去查看」后在终端中回复' }
-      }
-      const res = await run(
-        ['agent', 'send', '--json', '--id', formatSessionRef(session.id), `--text=${body}`],
-        20000
-      )
-      if (!res.ok) {
-        return { ok: false, message: res.error || '发送回复失败' }
-      }
-      return { ok: true, message: '已发送回复，状态已切回进行中' }
+      if (session.kind !== 'chat') return { ok: false, message: '请在终端中回复' }
+      const res = await run(['agent', 'send', '--json', '--id', nativeId(session), `--text=${body}`, ...onHost(session.hostId)], 20000)
+      return res.ok ? { ok: true } : { ok: false, message: res.error || '发送回复失败' }
     },
 
-    async readLatestReply(sessionId: string): Promise<{ ok: boolean; text: string; error?: string }> {
-      const res = await run(['agent', 'read', '--json', '--id', formatSessionRef(sessionId), '--limit', '100'])
-      if (!res.ok) {
-        return { ok: false, text: '', error: res.error || '读取对话记录失败' }
-      }
-      const entries = ((res.result as { entries?: { kind?: string; role?: string; text?: string }[] } | null)?.entries ?? [])
-      for (let i = entries.length - 1; i >= 0; i -= 1) {
-        const entry = entries[i]
-        if (entry.kind === 'message' && entry.role === 'assistant' && entry.text?.trim()) {
-          const full = entry.text.trim()
-          // Stay safely below Orca's 16 KiB per-text render cap (UTF-8 Chinese chars are 3 bytes).
-          const maxChars = 4000
-          if (full.length > maxChars) {
-            return {
-              ok: true,
-              text: `${full.slice(0, maxChars).trimEnd()}\n\n...（完整回复较长，请点击「去查看」回到原对话阅读全文）`
-            }
-          }
-          return { ok: true, text: full }
-        }
-      }
-      return { ok: true, text: '暂未读到助手正文回复。' }
+    async readLatestReply(session) {
+      const entries = await history(session)
+      const latest = entries.reverse().find((entry) => entry.kind === 'message' && entry.role === 'assistant' && str(entry.text).trim())
+      if (!entries.length) return { ok: false, text: '', error: '未找到该对话的记录' }
+      const full = str(latest?.text).trim()
+      return { ok: true, text: full.length > 4000 ? `${full.slice(0, 4000).trimEnd()}\n\n…（请在原对话中阅读全文）` :
+        full || '暂未读到助手正文回复。' }
     }
   }
 }

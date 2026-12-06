@@ -1,5 +1,5 @@
 // Panel <-> Worker typed RPC and push-event contract.
-export type RawAgentState = 'working' | 'blocked' | 'waiting' | 'done'
+export type RawAgentState = 'working' | 'blocked' | 'waiting' | 'done' | 'unknown'
 export type ReviewBucket = 'review' | 'working' | 'done'
 export type WorkspaceScopeSetting = 'all' | 'focused'
 
@@ -15,44 +15,22 @@ export interface LiveSession {
   title: string
   lastAssistantMessage: string
   updatedAt: number
-  /** Number of live running subagents, background commands, or orchestrated child workers under this session. */
   activeChildCount?: number
-  /** True when this session is a dispatched subordinate worker whose coordinator session is still live. */
-  hasLiveParent?: boolean
-  /** Bot name when this session belongs to an Orca Bot (from worktree ps `bot` / `repo === 'Bots'`). */
   botName?: string
-  /** Activity/tab title reported by Orca worktree ps (may differ from conversationName on Bot home chats). */
   activityTitle?: string
-  /** Latest prompt text that triggered this session's current/last turn (from worktree ps). */
   prompt?: string
-  /** Epoch ms when the current rawState began (from worktree ps `stateStartedAt`). */
   stateStartedAt?: number
-  /** Parsed Orca inter-agent mail type when `prompt` starts with `──── From: ... (<type>) ────`. */
-  promptMailType?: string
-  /** Sender session id parsed from inter-agent mail envelope, if any. */
-  promptMailFromSessionId?: string
-  /** Supervising Run id parsed from `From: RUN:RUN_... (run:run_...)` mail envelope (only sent to workers). */
-  promptMailFromRunId?: string
-  /** True when `prompt` starts with Orca's official supervised worker preamble (`Your task ID is: task_...`). */
-  isDispatchedWorkerPrompt?: boolean
-  /** True when this session is registered as a supervised worker in `orca orchestration worker-list`. */
-  isSupervisedWorker?: boolean
-  /** Independent runtime evidence for delegation; prompt text alone is not evidence. */
-  delegationEvidence?: 'parent' | 'worker' | 'inbox'
-  /** Whether current prompt-derived delegation metadata was corroborated by runtime evidence. */
-  promptDelegationVerified?: boolean
-  /** True when an agent-delegated launch callback/handoff is corroborated by runtime evidence. */
-  isAgentLaunchedDelegation?: boolean
-  /** Target reviewer session id resolved from an agent-launched delegation prompt, if any. */
-  delegatedLaunchTargetSessionId?: string
-  /** Latest epoch ms when this session sent status/worker_done/answer/merge_ready to another live session or Bot. */
-  lastOutgoingAgentReplyAt?: number
-  /** True when the latest outgoing agent reply was addressed to a Bot session. */
-  lastOutgoingAgentReplyToIsBot?: boolean
-  /** Latest epoch ms when another live session or Bot sent question/handoff/directive/dispatch to this session. */
-  lastIncomingDelegationAt?: number
-  /** Display name of the live Bot or upstream coordinator reviewing this session's delegated turn. */
-  delegatedReviewerName?: string
+  hostId?: string
+  nativeSessionId?: string
+  scope?: string
+  dispatchId?: string
+  delegated?: boolean
+  verifiedDelegatedInput?: boolean
+  verifiedIndependentInput?: boolean
+  inputRevision?: string
+  queued?: boolean
+  availability?: import('./graph').Availability
+  places?: string[]
 }
 
 export interface ReviewCard {
@@ -64,11 +42,13 @@ export interface ReviewCard {
   needsDecision: boolean
   activeChildCount: number
   waitingForChildren: boolean
-  /** Missing from the latest successful live session listing; retained until explicitly handled. */
+  workspaceKey?: string
+  sessionId?: string
   unavailable?: boolean
-  /** Child work ended, but no changed assistant reply confirmed that a final summary arrived. */
+  children?: ChildTaskItem[]
+  blockedChildCount?: number
   needsSummary?: boolean
-  delegatedReviewerName?: string
+  blockedChildren?: BlockedChild[]
   worktreeId: string
   workspace: string
   repo: string
@@ -80,7 +60,43 @@ export interface ReviewCard {
   completedAt: number | null
 }
 
+export interface ChildTaskItem {
+  id: string
+  title: string
+  workspace: string
+  workspaceKey?: string
+  agent: string
+  rawState: RawAgentState
+  needsDecision: boolean
+  updatedAt: number
+  unavailable?: boolean
+  children: ChildTaskItem[]
+  blockedChildCount?: number
+}
+
+export interface BlockedChild {
+  id: string
+  title: string
+  state: 'blocked' | 'waiting'
+  navigable: boolean
+}
+
+export interface FocusState {
+  focusRevision: number
+  workspaceKey: string | null
+  focusedWorktreeId: string | null
+  focusedWorkspace: string | null
+  focusedSessionId: string | null
+  activeCardId: string | null
+}
+
+export type OpenCardResult = { requestId: string; focus: FocusState; snapshot?: BoardSnapshot } & (
+  | { kind: 'focused'; ok: true; message?: undefined }
+  | { kind: 'workspace-only' | 'closed' | 'unverified' | 'superseded'; ok: false; message: string }
+)
+
 export interface WorkspaceOption {
+  key?: string
   name: string
   repo: string
   reviewCount: number
@@ -96,6 +112,10 @@ export interface BoardSettingsView {
 }
 
 export interface BoardSnapshot {
+  revision?: number
+  focus?: FocusState
+  warnings?: string[]
+  unresolvedBlocked?: ChildTaskItem[]
   cards: ReviewCard[]
   workspaces: WorkspaceOption[]
   focusedWorkspace: string | null
@@ -107,8 +127,6 @@ export interface BoardSnapshot {
   }
   refreshedAt: number
   error: string | null
-  /** Non-fatal metadata failures that make ownership/status inference incomplete. */
-  warnings?: string[]
 }
 
 export interface ActionResult {
@@ -138,8 +156,8 @@ declare module 'orca' {
       output: ActionResult
     }
     'card.open': {
-      input: { id: string }
-      output: ActionResult
+      input: { id: string; requestId: string }
+      output: OpenCardResult
     }
     'card.reply': {
       input: { id: string; text: string }

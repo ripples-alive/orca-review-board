@@ -1,6 +1,6 @@
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { LiveSession } from './protocol'
-import type { FocusNativeChatOptions, OrcaCliAdapter } from './orcaCli'
+import type { OrcaCliAdapter } from './orcaCli'
 import * as workerModule from './worker'
 
 afterEach(() => {
@@ -12,46 +12,39 @@ function makeMockCli(sessionsRef: { list: LiveSession[] }): OrcaCliAdapter & {
   focused: string[]
   focusedBots: { botName: string; sessionId: string }[]
   focusedTabs: string[]
-  focusedTabOptions: (FocusNativeChatOptions | undefined)[]
 } {
   const sentReplies: { id: string; text: string }[] = []
   const focused: string[] = []
   const focusedBots: { botName: string; sessionId: string }[] = []
   const focusedTabs: string[] = []
-  const focusedTabOptions: (FocusNativeChatOptions | undefined)[] = []
   return {
     sentReplies,
     focused,
     focusedBots,
     focusedTabs,
-    focusedTabOptions,
-    hasCompleteSessionList: () => true,
-    async getSessionLocation(id) {
-      return sessionsRef.list.some((s) => s.id === id) ? 'located' : 'unknown'
+    async scan() {
+      return { sessions: [...sessionsRef.list], edges: [], coverage: new Map(),
+        released: new Map(), activeWorktreeId: null, warnings: [], canCheckClosure: () => false }
     },
-    async listSessions() {
-      return [...sessionsRef.list]
-    },
+    async getSessionLocation() { return 'located' },
     async focusSession(s) {
       focused.push(s.id)
-      return { ok: true, message: `已打开 ${s.workspace}` }
-    },
-    async focusBotChat(botName, sessionId) {
-      focusedBots.push({ botName, sessionId })
       return { ok: true }
     },
-    async focusNativeChatTab(title, options) {
-      focusedTabs.push(title)
-      focusedTabOptions.push(options)
-      return { ok: true, via: 'tab' }
+    async focusBotChat(session) {
+      focusedBots.push({ botName: session.botName || '', sessionId: session.id })
+      return { ok: true }
+    },
+    async selectNativeChat(session) {
+      focusedTabs.push(session.title)
+      return true
     },
     async sendReply(s, text) {
       sentReplies.push({ id: s.id, text })
       return { ok: true, message: '已发送回复' }
     },
-    async readLatestReply(id) {
-      const hit = sessionsRef.list.find((s) => s.id === id)
-      return { ok: true, text: hit?.lastAssistantMessage || '' }
+    async readLatestReply(session) {
+      return { ok: true, text: session.lastAssistantMessage }
     }
   }
 }
@@ -105,12 +98,11 @@ test('worker transitions working -> review, supports complete/reopen/reply, and 
   assert.equal(snap2.cards[0].bucket, 'review')
 
   // Opening workspace + focusing exact native chat tab does NOT clear review state.
-  const openRes = await worker.request('card.open', { id: 's1' })
-  assert.equal(openRes.ok, true)
-  assert.equal(openRes.message, undefined)
+  const openRes = await worker.request('card.open', { id: 's1', requestId: 'open-1' })
+  assert.equal(openRes.kind, 'workspace-only')
+  assert.equal(openRes.focus.activeCardId, 's1')
   assert.equal(worker.host.callsOf('workspace.open').length, 1)
   assert.deepEqual(cli.focusedTabs, ['首页导航改版'])
-  assert.deepEqual(cli.focusedTabOptions, [{ initialDelayMs: 180, session: sessionsRef.list[0] }])
 
   const snapAfterOpen = await worker.request('board.get', {})
   assert.equal(snapAfterOpen.cards[0].bucket, 'review')
@@ -162,9 +154,9 @@ test('transient listSessions failure on first run does not bootstrap empty store
   const baseCli = makeMockCli(sessionsRef)
   workerModule.__setCliAdapterForTests({
     ...baseCli,
-    async listSessions() {
+    async scan() {
       if (shouldFail) throw new Error('Orca busy')
-      return baseCli.listSessions()
+      return baseCli.scan()
     }
   })
 
@@ -189,7 +181,7 @@ test('card.open routes bot sessions directly through native focusBotChat without
         id: 'bot-101',
         kind: 'chat',
         agent: 'antigravity',
-        rawState: 'done',
+        rawState: 'working',
         worktreeId: 'folder:bot-home',
         workspace: '总控助手',
         repo: 'Bots',
@@ -207,7 +199,7 @@ test('card.open routes bot sessions directly through native focusBotChat without
 
   const worker = await mountWorker(workerModule, { host: mockHost() })
   await worker.request('board.get', { refresh: true })
-  const res = await worker.request('card.open', { id: 'bot-101' })
+  const res = await worker.request('card.open', { id: 'bot-101', requestId: 'open-bot' })
 
   assert.equal(res.ok, true)
   assert.equal(res.message, undefined)
@@ -217,160 +209,172 @@ test('card.open routes bot sessions directly through native focusBotChat without
   await worker.deactivate()
 })
 
-function sessionForRegression(overrides: Partial<LiveSession> = {}): LiveSession {
+function running(id: string, worktreeId: string, overrides: Partial<LiveSession> = {}): LiveSession {
   return {
-    id: 'retained-1', kind: 'chat', agent: 'codex', rawState: 'working',
-    worktreeId: 'wt-retained', workspace: '待验收项目', repo: 'review-project',
-    paneKey: 'pane-retained', title: '需要人工验收的工作',
-    lastAssistantMessage: '', updatedAt: 1000,
-    ...overrides
+    id, title: id, agent: 'codex', kind: 'chat', paneKey: id, worktreeId,
+    workspace: worktreeId, repo: 'repo', lastAssistantMessage: '', rawState: 'working',
+    updatedAt: Date.now(), availability: 'open', ...overrides
   }
 }
 
-test('missing unresolved conversations remain visible and can be explicitly archived without calling the CLI', async () => {
-  const sessionsRef = { list: [sessionForRegression()] }
-  const cli = makeMockCli(sessionsRef)
-  let detailReads = 0
-  cli.readLatestReply = async () => { detailReads += 1; return { ok: true, text: 'should not read' } }
-  workerModule.__setCliAdapterForTests(cli)
-  const worker = await mountWorker(workerModule, { host: mockHost() })
+function worktreeContext(workspaceId: string) {
+  return { workspaceId, displayName: workspaceId, branch: '', terminals: [] }
+}
+
+test('workspace changes transfer a singleton highlight and turn it off in a crowded worktree', async () => {
+  const sessions = [running('one', 'alpha'), running('two', 'beta'), running('three', 'beta'), running('four', 'gamma')]
+  const host = mockHost({ results: { 'workspace.readContext': worktreeContext('alpha') } })
+  workerModule.__setCliAdapterForTests(makeMockCli({ list: sessions }))
+  const worker = await mountWorker(workerModule, { host })
   try {
-    await worker.request('board.get', { refresh: true })
-    sessionsRef.list = [sessionForRegression({ rawState: 'done', lastAssistantMessage: '等待验收', updatedAt: 2000 })]
-    await worker.request('board.get', { refresh: true })
-    sessionsRef.list = []
-    const missing = await worker.request('board.get', { refresh: true })
-    assert.equal(missing.counts.review, 1)
-    assert.equal(missing.cards[0].unavailable, true)
-    assert.equal(missing.cards[0].title, '需要人工验收的工作')
-
-    const detail = await worker.request('card.detail', { id: 'retained-1' })
-    const reply = await worker.request('card.reply', { id: 'retained-1', text: '继续' })
-    const open = await worker.request('card.open', { id: 'retained-1' })
-    assert.equal(detail.ok, false)
-    assert.equal(reply.ok, false)
-    assert.equal(open.ok, false)
-    assert.equal(detailReads, 0)
-    assert.equal(cli.sentReplies.length, 0)
-    assert.equal(cli.focused.length, 0)
-
-    const archived = await worker.request('card.complete', { id: 'retained-1' })
-    assert.equal(archived.ok, true)
-    assert.equal(archived.snapshot?.counts.review, 0)
-    const refreshed = await worker.request('board.get', { refresh: true })
-    assert.equal(refreshed.counts.review, 0)
+    const first = await worker.request('board.get', { refresh: true })
+    assert.equal(first.focus?.activeCardId, 'one')
+    host.respond('workspace.readContext', worktreeContext('beta'))
+    await worker.emit('workspace.changed', { context: worktreeContext('beta') })
+    const crowded = await worker.request('board.get', {})
+    assert.equal(crowded.focus?.focusedWorktreeId, 'beta')
+    assert.equal(crowded.focus?.activeCardId, null)
+    assert.ok((crowded.focus?.focusRevision || 0) > (first.focus?.focusRevision || 0))
+    host.respond('workspace.readContext', worktreeContext('gamma'))
+    await worker.emit('workspace.changed', { context: worktreeContext('gamma') })
+    assert.equal((await worker.request('board.get', {})).focus?.activeCardId, 'four')
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
   }
 })
 
-test('closed working and review cards disappear without reopening their workspace', async () => {
-  const working = sessionForRegression({ id: 'closed-chat', prompt: '请处理这个任务' })
-  const review = sessionForRegression({ id: 'closed-terminal', kind: 'terminal', rawState: 'blocked' })
-  const other = sessionForRegression({ id: 'background', worktreeId: 'other-wt' })
-  const sessionsRef = { list: [working, review, other] }
-  const cli = makeMockCli(sessionsRef)
+test('a workspace.open acknowledgement alone cannot click a tag before the visible workspace matches', async () => {
+  const cli = makeMockCli({ list: [running('chat', 'dev')] })
+  const host = mockHost({ results: {
+    'workspace.readContext': worktreeContext('other'),
+    'workspace.list': { truncated: false, workspaces: [
+      { id: 'folder:dev', kind: 'folder', path: '/project', name: 'dev', branch: null, hostId: 'local' }
+    ] },
+    'workspace.open': { opened: true }
+  } })
   workerModule.__setCliAdapterForTests(cli)
-  const worker = await mountWorker(workerModule, { host: mockHost() })
-  try {
-    const started = await worker.request('board.get', { refresh: true })
-    assert.equal(started.counts.working, 2)
-    assert.equal(started.counts.review, 1)
-    sessionsRef.list = [other]
-    cli.getSessionLocation = async (id) => id === other.id ? 'located' : 'closed'
-
-    // This click happens before the next background refresh.
-    const opened = await worker.request('card.open', { id: working.id })
-    assert.equal(opened.ok, false)
-    assert.deepEqual(opened.snapshot?.cards.map(({ id, bucket }) => [id, bucket]), [[other.id, 'working']])
-    assert.equal(worker.host.callsOf('workspace.open').length, 0)
-    assert.equal(cli.focused.length + cli.focusedTabs.length + cli.focusedBots.length, 0)
-  } finally {
-    await worker.deactivate()
-  }
-})
-
-test('a truncated catalog cannot archive a missing working session', async () => {
-  const waiting = sessionForRegression({ id: 'background', prompt: '请处理这个任务' })
-  const sessionsRef = { list: [waiting] }
-  const cli = makeMockCli(sessionsRef)
-  workerModule.__setCliAdapterForTests(cli)
-  const worker = await mountWorker(workerModule, { host: mockHost() })
+  const worker = await mountWorker(workerModule, { host })
   try {
     await worker.request('board.get', { refresh: true })
-    sessionsRef.list = []
-    cli.hasCompleteSessionList = () => false
-    cli.getSessionLocation = async () => { throw new Error('should not claim closure from partial inventory') }
-    const partial = await worker.request('board.get', { refresh: true })
-    assert.equal(partial.cards[0]?.unavailable, true)
-
-    cli.hasCompleteSessionList = () => true
-    sessionsRef.list = [waiting]
-    const recovered = await worker.request('board.get', { refresh: true })
-    assert.deepEqual(recovered.cards.map(({ id, bucket }) => [id, bucket]), [[waiting.id, 'working']])
+    const result = await worker.request('card.open', { id: 'chat', requestId: 'chat-open' })
+    assert.equal(result.kind, 'unverified')
+    assert.equal(result.focus.activeCardId, null)
+    assert.deepEqual(cli.focusedTabs, [])
+    assert.deepEqual(host.callsOf('workspace.open'), [{ workspaceId: 'folder:dev' }])
+    assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
   }
 })
 
-test('unsafe chat focus does not fall through to another title or unscoped UI click', async () => {
-  const sessionsRef = { list: [sessionForRegression()] }
-  const cli = makeMockCli(sessionsRef)
-  let focusAttempts = 0
+test('a late terminal response cannot overwrite a newer navigation or block reply processing', async () => {
+  let resolveOld: (() => void) | undefined
+  let entered: (() => void) | undefined
+  const oldEntered = new Promise<void>((resolve) => { entered = resolve })
+  const hold = new Promise<void>((resolve) => { resolveOld = resolve })
+  const cli = makeMockCli({ list: [
+    running('terminal', 'dev', { kind: 'terminal' }),
+    running('bot', 'dev', { botName: 'assistant' })
+  ] })
   workerModule.__setCliAdapterForTests({
     ...cli,
-    async focusChatSession() {
-      focusAttempts += 1
-      return { ok: false, error: '存在同名对话，请手动选择' }
+    async focusSession() {
+      entered?.()
+      await hold
+      return { ok: true }
+    }
+  })
+  const host = mockHost({ results: { 'workspace.readContext': worktreeContext('dev') } })
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    await worker.request('board.get', { refresh: true })
+    const old = worker.request('card.open', { id: 'terminal', requestId: 'open-first' })
+    await oldEntered
+    const next = worker.request('card.open', { id: 'bot', requestId: 'open-next' })
+    const reply = await worker.request('card.reply', { id: 'bot', text: '请继续' })
+    assert.equal(reply.ok, true)
+    resolveOld?.()
+    assert.equal((await old).kind, 'superseded')
+    const latest = await next
+    assert.equal(latest.kind, 'focused')
+    assert.equal(latest.focus.focusedSessionId, 'bot')
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    resolveOld?.()
+    await worker.deactivate()
+  }
+})
+
+test('a missing working root stays working during incomplete coverage, and exact closure archives without a new review', async () => {
+  const source = { list: [running('root', 'dev')] }
+  const base = makeMockCli(source)
+  let complete = false
+  let checked = 0
+  workerModule.__setCliAdapterForTests({
+    ...base,
+    async scan() {
+      return { ...await base.scan(), canCheckClosure: () => complete }
+    },
+    async getSessionLocation() {
+      checked += 1
+      return 'closed'
+    }
+  })
+  const host = mockHost()
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    await worker.request('board.get', { refresh: true })
+    source.list = []
+    const absent = await worker.request('board.get', { refresh: true })
+    assert.equal(absent.cards[0].unavailable, true)
+    assert.equal(absent.cards[0].bucket, 'working')
+    assert.equal(checked, 0)
+    complete = true
+    const closed = await worker.request('board.get', { refresh: true })
+    assert.equal(checked, 1)
+    assert.deepEqual(closed.counts, { review: 0, working: 0, done: 1 })
+    assert.deepEqual(host.callsOf('notifications.show'), [])
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a status event from a quickly reopened pane invalidates an in-flight close observation', async () => {
+  const source = { list: [running('reopen-race', 'dev')] }
+  const base = makeMockCli(source)
+  let entered: (() => void) | undefined
+  let delivered: (() => void) | undefined
+  const waiting = new Promise<void>((resolve) => { entered = resolve })
+  const release = new Promise<void>((resolve) => { delivered = resolve })
+  workerModule.__setCliAdapterForTests({
+    ...base,
+    async scan() { return { ...await base.scan(), canCheckClosure: () => true } },
+    async getSessionLocation() {
+      entered?.()
+      await release
+      return 'closed'
     }
   })
   const worker = await mountWorker(workerModule, { host: mockHost() })
   try {
     await worker.request('board.get', { refresh: true })
-    const opened = await worker.request('card.open', { id: 'retained-1' })
-    assert.equal(opened.ok, false)
-    assert.equal(opened.message, '存在同名对话，请手动选择')
-    assert.equal(focusAttempts, 1)
-    assert.deepEqual(cli.focusedTabs, [])
-    assert.deepEqual(cli.focused, [])
-    assert.equal(worker.host.callsOf('workspace.open').length, 0)
+    source.list = []
+    const pending = worker.request('board.get', { refresh: true })
+    await waiting
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'dev', paneKey: 'reopen-race', sessionId: 'reopen-race', state: 'working', receivedAt: Date.now()
+    })
+    source.list = [running('reopen-race', 'dev')]
+    delivered?.()
+    const result = await pending
+    assert.equal(result.counts.done, 0)
+    assert.equal(result.counts.working, 1)
+    assert.equal((await worker.request('board.get', { refresh: true })).cards[0].unavailable, false)
+    assert.deepEqual(worker.refusals, [])
   } finally {
-    await worker.deactivate()
-  }
-})
-
-test('partial orchestration warnings remain visible without discarding a successful session list', async () => {
-  const sessionsRef = { list: [sessionForRegression()] }
-  const cli = makeMockCli(sessionsRef)
-  workerModule.__setCliAdapterForTests({ ...cli, getWarnings: () => ['编排列表已截断，归属不确定的会话保留待审'] })
-  const worker = await mountWorker(workerModule, { host: mockHost() })
-  try {
-    const snapshot = await worker.request('board.get', { refresh: true })
-    assert.equal(snapshot.cards.length, 1)
-    assert.equal(snapshot.error, null)
-    assert.deepEqual(snapshot.warnings, ['编排列表已截断，归属不确定的会话保留待审'])
-  } finally {
-    await worker.deactivate()
-  }
-})
-
-test('unknown detail ids never reach the CLI and live blocked cards cannot be dismissed as complete', async () => {
-  const sessionsRef = { list: [sessionForRegression({ rawState: 'blocked' })] }
-  const cli = makeMockCli(sessionsRef)
-  let detailReads = 0
-  cli.readLatestReply = async () => { detailReads += 1; return { ok: true, text: '' } }
-  workerModule.__setCliAdapterForTests(cli)
-  const worker = await mountWorker(workerModule, { host: mockHost() })
-  try {
-    await worker.request('board.get', { refresh: true })
-    const detail = await worker.request('card.detail', { id: 'not-on-board' })
-    assert.equal(detail.ok, false)
-    assert.equal(detailReads, 0)
-    const complete = await worker.request('card.complete', { id: 'retained-1' })
-    assert.equal(complete.ok, false)
-    assert.equal((await worker.request('board.get', {})).counts.review, 1)
-  } finally {
+    delivered?.()
     await worker.deactivate()
   }
 })
