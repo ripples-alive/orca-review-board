@@ -310,3 +310,121 @@ test('release needs the exact current owner, captured archive and a complete wor
   workerScope = 'all'
   assert.equal((await adapter.scan()).released.get(id), JSON.stringify([resource.endpointIncarnation, dispatch]))
 })
+
+test('a located released Chat verifies a 145-character native brief and a later timestamp-free human turn', async () => {
+  const spec = '核验评审看板当前的子任务关联。'.repeat(40)
+  const input = brief(spec)
+  const preview = `You are working inside Orca, a multi-agent IDE. Your task ID is: ${task} === TASK === ${spec}`.slice(0, 145)
+  const human = '现在开始一个独立的新问题。'
+  const incarnation = `structured:${child}`
+  const resource = { ownerDispatchId: dispatch, endpointIncarnation: incarnation, terminalHandle: handle,
+    releaseState: 'released', releaseCompletedAt: now + 900, archive: { status: 'captured' } }
+  let newInput = false
+  let queried = 0
+  const run: OrcaJsonRunner = async (args) => {
+    switch (argsKey(args)) {
+      case 'worktree ps': return found({ worktrees: [{ worktreeId: 'wt-1', agents: [{
+        orcaSessionId: child, paneKey: childPane, prompt: newInput ? human : preview, stateStartedAt: now + 1000
+      }] }] })
+      case 'orchestration worker-list': return found({ page: { nextCursor: null }, workers: [{
+        dispatchId: dispatch, taskId: task, runId, dispatchStatus: 'completed', agentTerminalHandle: handle,
+        terminalState: 'released', resource
+      }] })
+      case 'orchestration worker-show':
+        queried++
+        return found({ terminalResource: resource, dispatch: {
+          id: dispatch, taskId: task, runId, assigneePaneKey: childPane, assigneeHandle: handle,
+          processIncarnation: incarnation, dispatchedAt: now, completedAt: now + 500
+        } })
+      case 'agent show': return found({ orcaSessionId: child, places: [{ paneKey: childPane, worktreeId: 'wt-1' }] })
+      case 'orchestration task-list': return found({ tasks: [{ id: task, spec }] })
+      case 'agent read': return found({ orcaSessionId: child, entries: [
+        { kind: 'message', role: 'user', text: input },
+        { kind: 'message', role: 'assistant', text: '已完成委派。' },
+        ...(newInput ? [{ kind: 'message', role: 'user', text: human }] : [])
+      ] })
+      default: return fallback(args, [agent(root), agent(child, { state: newInput ? 'working' : 'done' })])
+    }
+  }
+  const scan = await createOrcaCliAdapter(run).scan()
+  assert.equal(queried, 1)
+  assert.equal(buildGraph(scan.sessions, scan.edges).edges.get(formatSessionRef(child))?.parent, formatSessionRef(root))
+  newInput = true
+  const later = await createOrcaCliAdapter(run).scan()
+  assert.equal(buildGraph(later.sessions, later.edges, scan.edges).membership.get(formatSessionRef(child))?.kind, 'root')
+})
+
+test('a native mail envelope missing from both inbox windows stays unresolved and a direct Bot input stays root', async () => {
+  const id = formatSessionRef(child)
+  const envelope = `──── From: ${formatSessionRef(root)} (handoff) ────\n${'委派说明'.repeat(300)}\n[Reply: orca orchestration reply --id msg_evicted --from ${id} --body '...']\n${'─'.repeat(60)}`
+  let input = envelope
+  const calls: string[][] = []
+  const run: OrcaJsonRunner = async (args) => {
+    calls.push(args)
+    switch (argsKey(args)) {
+      case 'worktree ps': return found({ worktrees: [{ bot: 'assistant', agents: [{
+        orcaSessionId: child, paneKey: childPane, prompt: input.slice(0, 145)
+      }] }] })
+      case 'bot chats': return found({ chats: [{ id: child, closed: false, home: true }] })
+      case 'agent read': return found({ orcaSessionId: child, entries: [{ kind: 'message', role: 'user', text: input }] })
+      case 'orchestration inbox': return found({ messages: args.includes('--terminal') ? [] :
+        Array.from({ length: 1000 }, () => ({ type: 'status' })) })
+      default: return fallback(args, [agent(child, { repo: 'Bots', workspace: 'assistant', state: 'waiting' })])
+    }
+  }
+  const scan = await createOrcaCliAdapter(run).scan()
+  assert.equal(buildGraph(scan.sessions, scan.edges).membership.get(id)?.kind, 'unresolved')
+  assert.ok(calls.some((args) => args.includes('--terminal') && args.includes(id)))
+  input = '这里是我直接发起的新问题。'
+  const direct = await createOrcaCliAdapter(run).scan()
+  assert.equal(buildGraph(direct.sessions, direct.edges).membership.get(id)?.kind, 'root')
+})
+
+test('a Bot-owned Git worktree classifies Chat sessions by exact Bot directory membership', async () => {
+  const adapter = createOrcaCliAdapter(async (args) => {
+    if (argsKey(args) === 'worktree ps') return found({ worktrees: [{
+      worktreeId: 'wt-1', bot: 'assistant', agents: [agent(child), agent(other)]
+    }] })
+    if (argsKey(args) === 'bot chats') return found({ chats: [{ id: other, home: false, closed: false }] })
+    return fallback(args, [agent(child), agent(other)])
+  })
+  const scan = await adapter.scan()
+  assert.deepEqual(scan.sessions.map(({ botName }) => botName), [undefined, 'assistant'])
+})
+
+test('the Orca 1.4.293 terminal receipt verifies the exact split by handle, tab and worktree', async () => {
+  let worktreeId = 'wt-1'
+  const adapter = createOrcaCliAdapter(async (args) => args[1] === 'list'
+    ? found({ terminals: [
+      { connected: true, handle: 'chosen', ptyId: 'pty1', tabId: 'tab', leafId: 'first', worktreeId: 'wt-1' },
+      { connected: true, handle: 'different', ptyId: 'pty2', tabId: 'tab', leafId: 'second', worktreeId: 'wt-1' }
+    ] })
+    : found({ focus: { navigated: true, handle: 'chosen', tabId: 'tab', worktreeId } }))
+  const terminal = target({ kind: 'terminal', paneKey: 'tab:first' })
+  assert.equal((await adapter.focusSession(terminal, () => true)).ok, true)
+  worktreeId = 'different-worktree'
+  assert.equal((await adapter.focusSession(terminal, () => true)).ok, false)
+})
+
+test('a finished verified mail turn yields to a later independent timestamp-free input', async () => {
+  const id = formatSessionRef(child)
+  const oldMessage = 'msg_previous'
+  const previousInput = `──── From: ${formatSessionRef(root)} (handoff) ────\n已结束的交接\n[Reply: orca orchestration reply --id ${oldMessage} --from ${id} --body '...']\n${'─'.repeat(60)}`
+  const human = '上一项已经完成，请另起一个问题。'
+  const adapter = createOrcaCliAdapter(async (args) => {
+    if (argsKey(args) === 'worktree ps') return found({ worktrees: [{ worktreeId: 'wt-1', agents: [{
+      orcaSessionId: child, paneKey: childPane, prompt: human, stateStartedAt: now + 1000
+    }] }] })
+    if (argsKey(args) === 'agent read') return found({ orcaSessionId: child, entries: [
+      { kind: 'message', role: 'user', text: previousInput },
+      { kind: 'message', role: 'assistant', text: '已完成。' },
+      { kind: 'message', role: 'user', text: human }
+    ] })
+    return fallback(args, [agent(root), agent(child)])
+  })
+  const old = target({ rawState: 'done', scope: 'mail', delegated: true })
+  const edge = { child: id, parent: formatSessionRef(root), scope: 'mail', evidence: 'addressed-mail' as const, sourceId: oldMessage }
+  const scan = await adapter.scan([{ session: old, edge }])
+  assert.equal(scan.sessions.find((item) => item.id === id)?.verifiedIndependentInput, true)
+  assert.equal(buildGraph(scan.sessions, scan.edges, [edge]).membership.get(id)?.kind, 'root')
+})

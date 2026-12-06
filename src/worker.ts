@@ -67,6 +67,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let workspaceName: string | null = null
   let focusedId: string | null = null
   let exactFocusKnown = false
+  let navigationFocus = false
   let currentFocus: FocusState = {
     focusRevision, workspaceKey: null, focusedWorktreeId: null,
     focusedWorkspace: null, focusedSessionId: null, activeCardId: null
@@ -131,15 +132,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (nextId !== workspaceHint || (!nextId && nextName !== workspaceName)) {
       focusedId = null
       exactFocusKnown = false
+      navigationFocus = false
     }
     workspaceHint = nextId
     workspaceName = nextName
-    // Orca 1.4.291 has no activeSurface. Only use this when the host supplies
+    // Orca 1.4.293 still has no activeSurface. Only use this when the host supplies
     // a discriminated selection with stable identity.
     const surface = context && 'activeSurface' in context ? context.activeSurface : undefined
     if (!surface || typeof surface !== 'object' || !('kind' in surface)) return
     if (surface.kind === 'editor' || surface.kind === 'browser' || surface.kind === 'none') {
       exactFocusKnown = true
+      navigationFocus = false
       focusedId = null
       return
     }
@@ -147,6 +150,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const pane = surface.kind === 'terminal' && 'paneKey' in surface ? surface.paneKey : undefined
     if (typeof key !== 'string' && typeof pane !== 'string') return
     exactFocusKnown = true
+    navigationFocus = false
     const matches = liveSessions.filter((session) => workspaceMatches(session, nextId) &&
       (typeof key === 'string' ? bareSessionId(session.nativeSessionId ?? session.id) === bareSessionId(key)
         : session.paneKey === pane || session.places?.includes(String(pane))))
@@ -194,13 +198,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     const verified = Boolean(focused && !isArchived(focused) &&
       ((parent && (parent.id === focusedId || includesChild(parent))) ||
         unresolvedBlocked.some((card) => card.id === focusedId && !card.unavailable)))
+    const workspaceCard = !exactFocusKnown && matchingKeys.size === 1 && matching.length === 1 ? matching[0].id : null
+    const source: FocusState['source'] = verified ? navigationFocus ? 'navigation' : 'surface' : workspaceCard ? 'workspace' : null
     const next = {
+      source,
       workspaceKey: workspace,
       focusedWorktreeId: workspaceHint,
       focusedWorkspace: workspaceName,
       focusedSessionId: verified ? focusedId : null,
-      activeCardId: verified ? parent?.id ?? null :
-        (!exactFocusKnown && matchingKeys.size === 1 && matching.length === 1 ? matching[0].id : null)
+      activeCardId: verified ? parent?.id ?? null : workspaceCard
     }
     if (Object.entries(next).some(([key, value]) => currentFocus[key as keyof typeof next] !== value)) {
       currentFocus = { ...next, focusRevision: ++focusRevision }
@@ -417,6 +423,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   orca.panels.handle('board.get', async (input) => {
+    if (input?.refresh && navigationFocus) {
+      navigationFocus = false
+      focusedId = null
+    }
     await readHostFocus(true)
     if (input?.refresh || refreshedAt === 0) return refresh()
     return readSnapshot()
@@ -457,6 +467,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   })
 
+  async function findHostWorkspace(session: LiveSession) {
+    const { workspaces, truncated } = await orca.host.call('workspace.list')
+    if (truncated) return undefined
+    const matches = workspaces.filter((workspace) => (workspace.hostId || 'local') === (session.hostId || 'local') &&
+      (workspaceMatches(session, workspace.id) || (workspace.kind === 'worktree' && workspace.projectId &&
+        `${workspace.projectId}::${workspace.path}` === session.worktreeId)))
+    return matches.length === 1 ? matches[0] : undefined
+  }
+
   orca.panels.handle('card.open', ({ id, requestId }): Promise<OpenCardResult> => {
     const sequence = ++openSequence
     const initialEvent = focusEvent
@@ -492,63 +511,70 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       if (location !== 'located') return result('unverified', '暂时无法确认对话位置')
 
+      if (focusEvent !== initialEvent && workspaceHint !== initialWorkspace) return superseded()
+      const priorFocus = focusEvent
+      const native = session.kind === 'terminal' ? await cli.focusSession(session, current) :
+        session.botName ? await cli.focusBotChat(session, current) : null
+      if (!current()) return superseded()
+
       let confirmed = false
       let workspaceOnly = false
-      let message = 'Orca 未确认目标对话，请在原工作区查看'
-      let targetWorkspaceId = session.worktreeId
-      const priorFocus = focusEvent
-      if (session.botName) {
-        if (focusEvent !== initialEvent && workspaceHint !== initialWorkspace) return superseded()
-        const receipt = await cli.focusBotChat(session, current)
-        confirmed = receipt.ok
-        message = receipt.message || message
-      } else if (session.kind === 'terminal') {
-        if (focusEvent !== initialEvent && workspaceHint !== initialWorkspace) return superseded()
-        const receipt = await cli.focusSession(session, current)
-        confirmed = receipt.ok
-        message = receipt.message || message
-      } else {
-        const { workspaces, truncated } = await orca.host.call('workspace.list')
-        const matches = workspaces.filter((workspace) => (workspace.hostId || 'local') === (session.hostId || 'local') &&
-          (workspaceMatches(session, workspace.id) || (workspace.kind === 'worktree' && workspace.projectId &&
-          `${workspace.projectId}::${workspace.path}` === session.worktreeId)))
-        const target = !truncated && matches.length === 1 ? matches[0] : undefined
+      let message = native?.message || 'Orca 未确认目标对话，请在原工作区查看'
+      let target: Awaited<ReturnType<typeof findHostWorkspace>>
+      if (native) {
+        const context = await readHostFocus()
         if (!current()) return superseded()
-        if (!target) return result('unverified', '无法唯一定位目标工作区')
-        targetWorkspaceId = target.id
-        hostWorkspaceIds.set(session.worktreeId, target.id)
-        if (focusEvent !== initialEvent && workspaceHint !== target.id && workspaceHint !== initialWorkspace) return superseded()
-        await orca.host.call('workspace.open', { workspaceId: target.id })
+        workspaceOnly = workspaceMatches(session, context?.workspaceId)
+        if (!workspaceOnly && context?.workspaceId && context.workspaceId !== initialWorkspace) {
+          target = await findHostWorkspace(session)
+          if (!current()) return superseded()
+          workspaceOnly = context.workspaceId === target?.id
+          if (workspaceOnly && target) hostWorkspaceIds.set(session.worktreeId, target.id)
+        }
+        if ((focusEvent !== priorFocus || (context?.workspaceId && context.workspaceId !== initialWorkspace)) &&
+            (!workspaceOnly || workspaceHint !== context?.workspaceId)) return superseded()
+        confirmed = native.ok && (!exactFocusKnown || focusedId === id)
+        if (confirmed) {
+          workspaceHint = workspaceOnly ? context?.workspaceId ?? session.worktreeId : session.worktreeId
+          workspaceName = session.workspace
+          focusedId = id
+          navigationFocus = !exactFocusKnown
+        }
+      }
+
+      if (!confirmed) {
+        target ??= await findHostWorkspace(session)
+        if (!current()) return superseded()
+        if (!target) return result(workspaceOnly ? 'workspace-only' : 'unverified',
+          workspaceOnly ? message : '无法唯一定位目标工作区', await readSnapshot())
+        const targetId = target.id
+        if (focusEvent !== initialEvent && workspaceHint !== targetId && workspaceHint !== initialWorkspace) return superseded()
+        hostWorkspaceIds.set(session.worktreeId, targetId)
+        if (navigationFocus) {
+          focusedId = null
+          navigationFocus = false
+        }
+        await orca.host.call('workspace.open', { workspaceId: targetId })
+        workspaceOnly = false
         for (let i = 0; i < 3 && current(); i += 1) {
-          if ((await readHostFocus())?.workspaceId === target.id) {
+          if ((await readHostFocus())?.workspaceId === targetId) {
             workspaceOnly = true
             break
           }
           if (i < 2) await new Promise((resolve) => setTimeout(resolve, 120))
         }
-        if (workspaceOnly && current()) {
-          await cli.selectNativeChat(session, () => current() && workspaceHint === target.id)
-          await readHostFocus()
-          confirmed = exactFocusKnown && focusedId === id && workspaceHint === target.id
-          workspaceOnly = workspaceHint === target.id
-          message = `已切到工作区「${session.workspace}」，Orca 尚未确认目标标签获得焦点`
+        if (workspaceOnly && current() && !session.botName && session.kind === 'chat') {
+          // Recheck the native location after switching, in case the tab closed meanwhile.
+          if (await cli.getSessionLocation(session) === 'located' && current() && workspaceHint === targetId) {
+            await cli.selectNativeChat(session, () => current() && workspaceHint === targetId)
+            await readHostFocus()
+          }
+          confirmed = exactFocusKnown && focusedId === id && workspaceHint === targetId
+          workspaceOnly = workspaceHint === targetId
         }
+        if (workspaceOnly) message = `已切到工作区「${session.workspace}」，Orca 尚未确认目标标签获得焦点`
       }
       if (!current()) return superseded()
-      if (session.botName || session.kind === 'terminal') {
-        const context = await readHostFocus()
-        if (!current()) return superseded()
-        workspaceOnly = workspaceMatches(session, context?.workspaceId)
-        if ((focusEvent !== priorFocus && !workspaceOnly) ||
-            (context?.workspaceId && context.workspaceId !== initialWorkspace && !workspaceOnly)) return superseded()
-        if (exactFocusKnown && focusedId !== id) confirmed = false
-      }
-      if (confirmed) {
-        workspaceHint = targetWorkspaceId
-        workspaceName = session.workspace
-        focusedId = id
-        exactFocusKnown = true
-      }
       const snap = await readSnapshot()
       if (!current()) return superseded()
       if (!confirmed || snap.focus?.focusedSessionId !== id) {
@@ -606,6 +632,10 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   const subWs = orca.events.on('workspace.changed', (event) => {
     focusEvent += 1
+    if (navigationFocus) {
+      focusedId = null
+      navigationFocus = false
+    }
     applyHostContext(event.context)
     if (refreshedAt > 0) {
       void buildSnapshotFromStorage().catch(reportBackgroundError)

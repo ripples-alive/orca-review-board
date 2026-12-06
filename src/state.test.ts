@@ -243,3 +243,21 @@ describe('review state machine', () => {
   })
 
 })
+
+test('a waiting reply grace ignores an identical stale block and immediately accepts a new prompt', () => {
+  const now = Date.now()
+  const waiting = session({ rawState: 'waiting', stateStartedAt: now - 2000, updatedAt: now - 1000, prompt: '是否继续？' })
+  const seed = reconcileSessions(emptyStore(), [waiting], { now, seedExistingDoneOnFirstRun: false }).store
+  const sent = markCardWorking(seed, waiting, now)
+  const stale = reconcileSessions(sent, [{ ...waiting, updatedAt: now + 250 }], { now: now + 500, seedExistingDoneOnFirstRun: false })
+  const card = buildCards(stale.store, [waiting], []).cards[0]
+  assert.equal(card.bucket, 'working')
+  assert.equal(card.needsDecision, false)
+  assert.deepEqual(stale.newlyInReview, [])
+  const newer = { ...waiting, prompt: '请选择一项部署配置。' }
+  const block = reconcileSessions(stale.store, [newer], { now: now + 700, seedExistingDoneOnFirstRun: false })
+  assert.equal(buildCards(block.store, [newer], []).cards[0].needsDecision, true)
+  assert.equal(block.newlyInReview.length, 1)
+  const expired = reconcileSessions(stale.store, [waiting], { now: now + 20_001, seedExistingDoneOnFirstRun: false })
+  assert.equal(expired.store.records[waiting.id].bucket, 'review')
+})

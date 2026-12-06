@@ -378,3 +378,64 @@ test('a status event from a quickly reopened pane invalidates an in-flight close
     await worker.deactivate()
   }
 })
+
+test('failed Bot and terminal focus share exact workspace fallback and never report session focus', async () => {
+  const source = { list: [running('bot-fallback', 'dev', { botName: 'assistant' }),
+    running('terminal-fallback', 'dev', { kind: 'terminal' })] }
+  const cli = makeMockCli(source)
+  workerModule.__setCliAdapterForTests({
+    ...cli,
+    async focusBotChat() { return { ok: false } },
+    async focusSession() { return { ok: false } }
+  })
+  const host = mockHost({ results: {
+    'workspace.readContext': worktreeContext('dev'),
+    'workspace.list': { truncated: false, workspaces: [
+      { id: 'dev', kind: 'folder', path: '/project', name: 'dev', branch: null, hostId: 'local' }
+    ] },
+    'workspace.open': { opened: true }
+  } })
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    await worker.request('board.get', { refresh: true })
+    for (const session of source.list) {
+      const result = await worker.request('card.open', { id: session.id, requestId: session.id })
+      assert.equal(result.kind, 'workspace-only')
+      assert.equal(result.focus.focusedSessionId, null)
+    }
+    assert.deepEqual(host.callsOf('workspace.open'), [{ workspaceId: 'dev' }, { workspaceId: 'dev' }])
+    assert.deepEqual(cli.focusedTabs, [])
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('navigation focus is a receipt and cannot return after leaving for another worktree', async () => {
+  const host = mockHost({ results: { 'workspace.readContext': worktreeContext('dev') } })
+  workerModule.__setCliAdapterForTests(makeMockCli({ list: [
+    running('bot-receipt', 'dev', { botName: 'assistant' }), running('chat', 'dev'), running('solo', 'other')
+  ] }))
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    await worker.request('board.get', { refresh: true })
+    const result = await worker.request('card.open', { id: 'bot-receipt', requestId: 'receipt' })
+    assert.equal(result.kind, 'focused')
+    assert.equal(result.focus.source, 'navigation')
+    assert.equal(result.focus.focusedSessionId, 'bot-receipt')
+    host.respond('workspace.readContext', worktreeContext('other'))
+    await worker.emit('workspace.changed', { context: worktreeContext('other') })
+    const switched = await worker.request('board.get', {})
+    assert.equal(switched.focus?.source, 'workspace')
+    assert.equal(switched.focus?.activeCardId, 'solo')
+    assert.equal(switched.focus?.focusedSessionId, null)
+    host.respond('workspace.readContext', worktreeContext('dev'))
+    await worker.emit('workspace.changed', { context: worktreeContext('dev') })
+    const returned = await worker.request('board.get', {})
+    assert.equal(returned.focus?.focusedSessionId, null)
+    assert.equal(returned.focus?.activeCardId, null)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})

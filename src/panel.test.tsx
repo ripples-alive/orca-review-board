@@ -175,9 +175,12 @@ test('one optimistic card highlights before the RPC resolves, then failure retur
   const click = view.press(reviewOpen)
   const request = await sent
   try {
-    await new Promise((resolve) => setTimeout(resolve, 0))
+    const optimistic = () => view.find({ type: 'Box', text: /首页导航改版 正在查看/ })
+    for (let i = 0; i < 20 && !optimistic(); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
     assert.equal(active().length, 1)
-    assert.ok(view.find({ type: 'Box', text: /首页导航改版 正在查看/ }))
+    assert.ok(optimistic())
   } finally {
     finish?.({ kind: 'unverified', ok: false, requestId: request, focus, message: '目标标签存在同名对话' })
     await click
@@ -221,7 +224,7 @@ test('blocked children are folded by default, expand in priority order and navig
   assert.equal(panel.find({ type: 'Callout', text: '部分主机未同步' }), null)
   await panel.press({ label: '同步提示' })
   assert.ok(panel.find({ type: 'Callout', text: '部分主机未同步' }))
-  await panel.press({ role: 'button', text: '查看阻塞' })
+  await panel.press({ role: 'button', text: '查看阻塞（1/2）' })
   const title = panel.find({ type: 'Text', text: '确认脚本权限' })
   const next = panel.find({ type: 'Text', text: '采集工作数据' })
   assert.ok(title && next && title.path < next.path)
@@ -260,4 +263,113 @@ test('a rejected reply keeps its draft and a successful retry moves the card to 
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.warnings, [])
   assert.deepEqual(panel.refusals, [])
+})
+
+test('an active cross-worktree child keeps its root in the following-workspace view', async () => {
+  const snap = sampleSnapshot()
+  snap.settings.workspaceScope = 'focused'
+  const root = snap.cards[0]
+  root.workspaceKey = 'wt-1'
+  root.children = [{ id: 'cross', title: '跨工作区子任务', workspace: snap.cards[1].workspace, workspaceKey: 'wt-2',
+    rawState: 'working', agent: 'codex', needsDecision: false, updatedAt: root.updatedAt, children: [] }]
+  snap.focus = { focusRevision: 1, workspaceKey: 'wt-2', focusedWorktreeId: 'wt-2',
+    focusedWorkspace: snap.cards[1].workspace, focusedSessionId: 'cross', activeCardId: root.id }
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'board.get': () => snap } }) })
+  assert.ok(panel.find({ type: 'Text', text: root.title }))
+  assert.ok(panel.find({ type: 'Text', text: '跨工作区子任务' }))
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+  assert.deepEqual(panel.refusals, [])
+})
+
+test('working blockers share one row with view and active root children use a card surface', async () => {
+  const snap = sampleSnapshot()
+  const [review, working] = snap.cards
+  const nested = (id: string, blocked: boolean) => ({
+    id, title: id, workspace: review.workspace, agent: 'codex',
+    rawState: blocked ? 'blocked' as const : 'working' as const, needsDecision: blocked, updatedAt: review.updatedAt, children: []
+  })
+  review.children = [nested('普通子任务', false)]
+  working.children = [nested('阻塞子任务', true)]
+  working.blockedChildCount = 1
+  snap.focus = { focusRevision: 1, workspaceKey: 'wt-1', focusedWorktreeId: 'wt-1',
+    focusedWorkspace: review.workspace, focusedSessionId: review.id, activeCardId: review.id }
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'board.get': () => snap } }) })
+  assert.equal(panel.findAll({ type: 'Badge', text: '1 个子任务阻塞' }).length, 1)
+  assert.ok(panel.find({ type: 'Row', text: '查看阻塞（1/1） 去查看' }))
+  await panel.press({ role: 'button', text: '子任务（1）' })
+  assert.ok(panel.findAll({ type: 'Box', text: /普通子任务 运行中/ }).some((box) => box.props.background === 'card'))
+  const wrap = panel.find({ type: 'Row', text: '确认完成 去查看 回复 看全文' })
+  assert.equal(wrap?.props.wrap, true)
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+  assert.deepEqual(panel.refusals, [])
+})
+
+test('a reopen error outlives the earlier reply success timer', async () => {
+  const snap = sampleSnapshot(true)
+  const realSetTimeout = globalThis.setTimeout
+  globalThis.setTimeout = ((task: () => void, ms?: number) => realSetTimeout(task, ms === 3000 ? 150 : ms)) as typeof setTimeout
+  try {
+    panel = await mount(panelModule, { host: mockHost({ requests: {
+      'board.get': () => snap,
+      'card.reply': () => ({ ok: true }),
+      'card.reopen': () => ({ ok: false, message: '这条归档会话已关闭，无法移回待审。' })
+    } }) })
+    await panel.press({ role: 'button', text: '回复' })
+    await panel.type({ label: '快捷回复' }, '请继续', { submit: true })
+    assert.ok(panel.find({ type: 'Callout', text: /已发送回复/ }))
+    await panel.toggle({ type: 'Collapsible', label: '已完成（1）' })
+    await panel.press({ role: 'button', text: '移回待审' })
+    await new Promise((resolve) => realSetTimeout(resolve, 200))
+    await panel.rerender()
+    assert.ok(panel.find({ type: 'Callout', text: /无法移回待审/ }))
+    const shrink = panel.findAll({ type: 'Box' }).filter((box) => box.props.shrink === false)
+    assert.ok(shrink.some((box) => box.text === '移回待审'))
+    assert.ok(panel.findAll({ type: 'Box' }).some((box) => box.props.minWidth === 0 && /无法移回待审/.test(box.text)))
+    assert.deepEqual(panel.errors, [])
+    assert.deepEqual(panel.warnings, [])
+    assert.deepEqual(panel.refusals, [])
+  } finally {
+    globalThis.setTimeout = realSetTimeout
+  }
+})
+
+test('a reply that arrives after unmount schedules no notice timer', async () => {
+  const snap = sampleSnapshot()
+  let finish: ((result: { ok: boolean }) => void) | undefined
+  let markEntered: (() => void) | undefined
+  const entered = new Promise<void>((resolve) => { markEntered = resolve })
+  let timers = 0
+  let unmounted = false
+  const realSetTimeout = globalThis.setTimeout
+  globalThis.setTimeout = ((task: () => void, ms?: number) => {
+    if (ms === 3000 && unmounted) timers++
+    return realSetTimeout(task, ms)
+  }) as typeof setTimeout
+  try {
+    panel = await mount(panelModule, { host: mockHost({ requests: {
+      'board.get': () => snap,
+      'card.reply': () => {
+        markEntered?.()
+        return new Promise((resolve) => { finish = resolve })
+      }
+    } }) })
+    const view = panel
+    await view.press({ role: 'button', text: '回复' })
+    const reply = view.type({ label: '快捷回复' }, '请继续', { submit: true }).catch(() => undefined)
+    await entered
+    await view.unmount()
+    unmounted = true
+    panel = undefined
+    finish?.({ ok: true })
+    await reply
+    assert.equal(timers, 0)
+    assert.deepEqual(view.errors, [])
+    assert.deepEqual(view.warnings, [])
+    assert.deepEqual(view.refusals, [])
+  } finally {
+    finish?.({ ok: true })
+    globalThis.setTimeout = realSetTimeout
+  }
 })

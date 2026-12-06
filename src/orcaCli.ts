@@ -205,17 +205,21 @@ interface InterAgentPrompt {
   fromHandleRaw: string
   body: string
   replyMessageId?: string
+  replyHandle?: string
 }
 
 function parseInterAgentPrompt(prompt: string): InterAgentPrompt | null {
   const text = prompt.replace(/\r\n/g, '\n').trimStart()
   const envelope = text.match(/^─{2,}\s*From:\s*(.+?)\s*\(([a-zA-Z0-9_-]+)\)\s*─{2,}/)
   if (!envelope) return null
+  const footer = text.match(/\[Reply: [^\n]*?orchestration\s+reply\s+--id\s+(msg_[a-z0-9_]+)[^\n]*\]\s*\n─{60}\s*$/i)
+  const replyHandle = footer?.[0].match(/\s--from\s+(?:"([^"]+)"|'([^']+)'|([^\s\]]+))/)
   return {
     mailType: envelope[2].toLowerCase(),
     fromHandleRaw: envelope[1].trim(),
     body: text.slice(envelope[0].length).trim(),
-    replyMessageId: text.match(/\[Reply: [^\n]*?orchestration\s+reply\s+--id\s+(msg_[a-z0-9_]+)[^\n]*\]\s*\n─{60}\s*$/i)?.[1]
+    replyMessageId: footer?.[1],
+    replyHandle: replyHandle?.[1] ?? replyHandle?.[2] ?? replyHandle?.[3]
   }
 }
 
@@ -318,6 +322,7 @@ interface WorkerOwner {
   handle: string
   state: string
   released: boolean
+  releaseAt: number
 }
 
 function workerOwners(workers: readonly JsonRow[]): WorkerOwner[] {
@@ -334,7 +339,7 @@ function workerOwners(workers: readonly JsonRow[]): WorkerOwner[] {
         !handle || str(resource.terminalHandle) !== handle) return []
     return [{
       host, id: sessionKey(host, formatSessionRef(bareId)), incarnation, dispatch, task, run, handle,
-      state: str(worker.dispatchStatus),
+      state: str(worker.dispatchStatus), releaseAt: epoch(resource.releaseCompletedAt),
       released: worker.terminalState === 'released' && resource.releaseState === 'released' &&
         epoch(resource.releaseCompletedAt) > 0 && row(resource.archive).status === 'captured'
     }]
@@ -388,12 +393,14 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
     return result.ok && formatSessionRef(str(data.orcaSessionId)) === nativeId(session) ? rows(data.entries) : []
   }
 
-  function inputMatchesPreview(input: string, preview: string): boolean {
+  function inputMatchesPreview(input: string, preview: string, hostPreview = false): boolean {
     const actual = input.replace(/\s+/g, ' ').trim()
     const observed = preview.replace(/\s+/g, ' ').trim()
     if (!observed || !actual) return false
     if (actual === observed) return true
-    return observed.length >= 190 && actual.startsWith(observed.replace(/(?:…|\.\.\.)$/, '').trimEnd())
+    const truncated = /(?:…|\.\.\.)$/.test(observed) || [...preview].length === 200
+    const prefix = observed.replace(/(?:…|\.\.\.)$/, '').trimEnd()
+    return Boolean(prefix && (hostPreview || truncated) && actual.startsWith(prefix))
   }
 
   async function focusThroughJumpPalette(session: LiveSession, current: () => boolean): Promise<boolean> {
@@ -539,6 +546,17 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
       }
       const sessions = new Map<string, LiveSession>()
       const anonymousChildren = new Map<string, number>()
+      const botCandidates = new Map<string, string>()
+      const botDirectories = new Map<string, Promise<JsonRow[]>>()
+      function botDirectory(host: string, bot: string): Promise<JsonRow[]> {
+        const key = sessionKey(host, bot.toLowerCase())
+        const cached = botDirectories.get(key)
+        if (cached) return cached
+        const query = run(['bot', 'chats', `--bot=${bot}`, '--all', '--json', ...onHost(host)], 5000)
+          .then((result) => result.ok ? rows(row(result.result).chats) : [])
+        botDirectories.set(key, query)
+        return query
+      }
       for (const agent of rows(agentResult.agents)) {
         if (!str(agent.orcaSessionId)) continue
         const nativeSessionId = formatSessionRef(str(agent.orcaSessionId))
@@ -558,6 +576,7 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
         const repo = str(agent.repo) || str(match?.worktree.repo)
         const workspace = str(agent.workspace) || str(match?.worktree.displayName) || '未分组工作区'
         const botName = str(match?.worktree.bot) || (repo === 'Bots' ? workspace : '')
+        if (botName && agent.kind !== 'terminal') botCandidates.set(id, botName)
         const kids = rows(psAgent.children).filter((kid) => !['completed', 'exited', 'stopped'].includes(str(kid.membership)) &&
           /^(working|running|queued|starting|blocked|waiting|pending|active)$/.test(str(kid.state)))
         const named = new Set<string>()
@@ -576,7 +595,7 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
           id, nativeSessionId, hostId, paneKey, worktreeId, repo, workspace,
           places: [...new Set([...(existing?.places ?? []), ...(paneKey ? [paneKey] : [])])],
           kind: agent.kind === 'terminal' ? 'terminal' : 'chat',
-          agent: str(agent.agent) || 'agent', botName: botName || undefined,
+          agent: str(agent.agent) || 'agent',
           title: str(agent.title).trim() || workspace, activityTitle: str(row(psAgent.activity).title),
           lastAssistantMessage: str(agent.lastAssistantMessage).trim(),
           rawState: normalizeState(agent.state), updatedAt: epoch(agent.updatedAt),
@@ -584,6 +603,16 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
           scope: JSON.stringify([id, worktreeId, epoch(match?.worktree.createdAt)]),
           availability: !paneKey ? 'unknown' : agent.sleeping === true || agent.state === 'sleeping' ? 'background' : 'open'
         })
+      }
+      const candidates = [...botCandidates]
+      for (let i = 0; i < candidates.length; i += 4) {
+        await Promise.all(candidates.slice(i, i + 4).map(async ([id, bot]) => {
+          const session = sessions.get(id)
+          if (!session) return
+          const chats = await botDirectory(session.hostId || 'local', bot)
+          if (chats.some((chat) => chat.closed !== true &&
+              formatSessionRef(str(chat.id) || str(chat.chatId)) === nativeId(session))) session.botName = bot
+        }))
       }
       const ownersById = new Map<string, WorkerOwner[]>()
       const owners = workerOwners(workerPages.data)
@@ -596,8 +625,14 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
       const released = new Map<string, string>()
       for (const [id, list] of ownersById) {
         const active = list.filter((owner) => !owner.released)
-        const [owner] = active.length ? active : list
-        if (active.length > 1 || (!active.length && list.length > 1)) continue
+        if (active.length > 1) continue
+        const session = sessions.get(id)
+        const previewTask = session?.prompt?.match(/^(?:You are working inside Orca, a multi-agent IDE\..*?)Your task ID is:\s*(task_[a-z0-9_-]+)/is)?.[1]
+        const matching = previewTask ? list.filter((owner) => owner.task === previewTask) : []
+        const byRelease = [...list].sort((a, b) => b.releaseAt - a.releaseAt)
+        const owner = active[0] ?? (matching.length === 1 ? matching[0] :
+          byRelease.length === 1 || byRelease[0].releaseAt > byRelease[1].releaseAt ? byRelease[0] : undefined)
+        if (!owner) continue
         currentOwners.set(id, owner)
         if (owner.released && workerPages.coverage === 'complete') released.set(id, dispatchScope(owner))
       }
@@ -706,19 +741,28 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
           const brief = verifyDispatchInput(str(entry.text), spec, nativeId(session), owner.dispatch, owner.task)
           return brief ? [{ entry, brief }] : []
         }) : []
-        const summary = `You are working inside Orca, a multi-agent IDE. Your task ID is: ${owner.task} === TASK === ${spec ?? ''}`
+        const header = `You are working inside Orca, a multi-agent IDE. Your task ID is: ${owner.task} === TASK ===`
+        const summary = `${header} ${spec ?? ''}`
         const preview = session.prompt || ''
-        const verified = briefs.length === 1 && briefs[0].entry === latest &&
-          (inputMatchesPreview(text, preview) || inputMatchesPreview(summary, preview)) &&
-          (!epoch(dispatch.completedAt) || session.updatedAt <= epoch(dispatch.completedAt) + 30_000)
-        const startedAt = epoch(latest?.createdAt) || epoch(latest?.timestamp)
-        const independentlyStarted = !verified && epoch(dispatch.completedAt) > 0 &&
-          startedAt > epoch(dispatch.completedAt) && inputMatchesPreview(text, session.prompt || '') &&
-          !parseInterAgentPrompt(text) && !text.includes('=== TASK ===')
-        if (creator || verified || independentlyStarted) {
+        const brief = briefs.length === 1 ? briefs[0] : undefined
+        const nativeSummary = preview.replace(/\s+/g, ' ').trim().startsWith(header)
+        const verified = Boolean(brief && brief.entry === latest &&
+          (inputMatchesPreview(text, preview, preview.includes(`Your task ID is: ${owner.task}`)) ||
+            inputMatchesPreview(summary, preview, nativeSummary)))
+        const finishedAt = epoch(dispatch.completedAt) || owner.releaseAt
+        const timestamp = epoch(latest?.createdAt) || epoch(latest?.timestamp)
+        const answeredBrief = brief && latest && brief.entry !== latest &&
+          entries.slice(entries.indexOf(brief.entry) + 1, entries.indexOf(latest))
+            .some((entry) => entry.kind === 'message' && entry.role === 'assistant' && str(entry.text).trim())
+        const startedAt = timestamp || (answeredBrief ? session.stateStartedAt ?? 0 : 0)
+        const independentlyStarted = !verified && finishedAt > 0 && startedAt > finishedAt &&
+          inputMatchesPreview(text, preview) && !parseInterAgentPrompt(text) &&
+          !text.includes('=== TASK ===') && latest?.source !== 'agent'
+        const coordinator = creator || (brief ? fromHandle(owner.host, brief.brief.coordinator) : undefined)
+        if (coordinator || verified || independentlyStarted) {
           inputProofs.set(session.id, {
             key,
-            coordinator: creator || (verified ? fromHandle(owner.host, briefs[0].brief.coordinator) ?? '' : ''),
+            coordinator: coordinator ?? '',
             verified, independent: independentlyStarted,
             revision: startedAt ? hashText(JSON.stringify([startedAt, text])) : undefined
           })
@@ -726,7 +770,6 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
       }
 
       const pending: (() => Promise<void>)[] = []
-      const botHomes = new Map<string, Promise<string | undefined>>()
       async function resolveMailHandle(host: string, handle: string): Promise<string | undefined> {
         const runMatch = handle.match(/^run:(run_[a-z0-9_-]+)$/i)
         if (runMatch && host === 'local') {
@@ -737,17 +780,10 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
         }
         if (!/^bot:/i.test(handle)) return fromHandle(host, handle)
         const bot = handle.slice(4)
-        const key = sessionKey(host, bot.toLowerCase())
-        const existing = botHomes.get(key)
-        if (existing) return existing
-        const loading = run(['bot', 'chats', `--bot=${bot}`, '--all', '--json', ...onHost(host)], 5000).then((result) => {
-          const home = result.ok ? unique(rows(row(result.result).chats)
-            .filter((chat) => chat.home === true && chat.closed === false)
-            .map((chat) => str(chat.id) || str(chat.chatId)).filter(Boolean)) : undefined
-          return home ? sessionKey(host, formatSessionRef(home)) : undefined
-        })
-        botHomes.set(key, loading)
-        return loading
+        const chats = await botDirectory(host, bot)
+        const home = unique(chats.filter((chat) => chat.home === true && chat.closed === false)
+          .map((chat) => str(chat.id) || str(chat.chatId)).filter(Boolean))
+        return home ? sessionKey(host, formatSessionRef(home)) : undefined
       }
 
       const alreadyAssigned = new Set(edges.map((edge) => edge.child))
@@ -770,7 +806,7 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
         const prompt = s.prompt || ''
         const envelope = parseInterAgentPrompt(prompt)
         const key = JSON.stringify([s.scope, s.paneKey, s.stateStartedAt, hashText(prompt)])
-        if (owner && !owner.released && inputProofs.get(s.id)?.key !== key) {
+        if (owner && (!owner.released || s.availability === 'open') && inputProofs.get(s.id)?.key !== key) {
           pending.push(() => probeDispatch(s, owner, key))
         }
         const old = prior.get(s.id)
@@ -783,13 +819,18 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
             const knownDelivery = entries.slice(0, -1).some((entry) =>
               parseInterAgentPrompt(str(entry.text))?.replyMessageId === old.edge?.sourceId)
             if (knownDelivery && inputMatchesPreview(body, prompt) && !parseInterAgentPrompt(body) &&
-                !body.includes('=== TASK ===') && (entries.at(-1)?.source === 'human' || old.humanReplyAt)) {
+                !body.includes('=== TASK ===') && entries.at(-1)?.source !== 'agent') {
               independentTurns.set(s.id, hashText(JSON.stringify([s.stateStartedAt, body])))
             }
           })
         }
         if (!envelope || !DIRECT_MAIL.has(envelope.mailType) || alreadyAssigned.has(s.id) ||
-            mailProofs.get(s.id)?.key === key || (old?.humanReplyAt && !old.edge)) continue
+            (old?.humanReplyAt && !old.edge)) continue
+        const wasDelegated = Boolean(s.delegated)
+        const hasNativeSender = /(?:^|[ (])(?:orca_session_id:|bot:|run:|dispatch:|structworker_)[^ )]+/i
+          .test(envelope.fromHandleRaw)
+        if (hasNativeSender) s.delegated = true
+        if (mailProofs.get(s.id)?.key === key) continue
         pending.push(async () => {
           const transcript = await history(s)
           const user = transcript.filter((item) => item.kind === 'message' && item.role === 'user')
@@ -799,11 +840,23 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
           if (previousUser && latestUser && previousText && !parseInterAgentPrompt(previousText) &&
               !previousText.startsWith('You are working inside Orca, a multi-agent IDE.') &&
               !transcript.slice(transcript.indexOf(previousUser) + 1, transcript.indexOf(latestUser))
-                .some((item) => item.kind === 'message' && item.role === 'assistant' && str(item.text).trim())) return
+                .some((item) => item.kind === 'message' && item.role === 'assistant' && str(item.text).trim())) {
+            s.delegated = wasDelegated
+            return
+          }
           const input = str(latestUser?.text)
-          if (!inputMatchesPreview(input, prompt)) return
+          if (!inputMatchesPreview(input, prompt, hasNativeSender)) {
+            if (s.botName && input && !parseInterAgentPrompt(input) && latestUser?.source !== 'agent') {
+              s.delegated = wasDelegated
+            }
+            return
+          }
           const full = parseInterAgentPrompt(input)
           if (!full) return
+          if (!full.replyMessageId && full.body.includes('[Reply:') && full.body.includes('─'.repeat(60))) {
+            s.delegated = wasDelegated
+            return
+          }
           const message = full.replyMessageId ? delegatedMailById.get(full.replyMessageId) : undefined
           const identifiesSender = (m: RawInboxMessage) => {
             const sender = m.from_handle.toLowerCase()
@@ -813,12 +866,16 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
           }
           let candidates = message ? [message] : full.replyMessageId ? [] :
             possibleMail.filter((m) => m.type === full.mailType && identifiesSender(m))
-          if (!candidates.length && statuses.get('inbox') !== 'complete') {
-            const runHandle = full.fromHandleRaw.match(/\brun:(run_[a-z0-9_]+)/i)?.[1]
-            const target = runHandle ? ['--run', runHandle] : ['--terminal', nativeId(s)]
-            const recovered = await run(['orchestration', 'inbox', ...target, '--full', '--limit', '100', '--json', ...onHost(host)], 5000)
-            if (recovered.ok) candidates = inboxMessages(row(recovered.result)).filter((m) =>
-              m.type === full.mailType && Boolean(full.replyMessageId) && m.id === full.replyMessageId)
+          if (!candidates.length && (full.replyMessageId || statuses.get('inbox') !== 'complete')) {
+            const runHandle = full.replyHandle?.match(/^run:(run_[a-z0-9_]+)$/i)?.[1] ||
+              full.fromHandleRaw.match(/\brun:(run_[a-z0-9_]+)/i)?.[1] || owner?.run
+            const targets = [...(runHandle ? [['--run', runHandle]] : []), ['--terminal', owner?.handle || nativeId(s)]]
+            for (const target of targets) {
+              const recovered = await run(['orchestration', 'inbox', ...target, '--full', '--limit', '100', '--json', ...onHost(host)], 5000)
+              if (recovered.ok) candidates = inboxMessages(row(recovered.result)).filter((m) =>
+                m.type === full.mailType && (full.replyMessageId ? m.id === full.replyMessageId : identifiesSender(m)))
+              if (candidates.length) break
+            }
           }
           const verified = new Map<string, string>()
           for (const m of candidates) {
@@ -845,7 +902,7 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
       }
 
       if (pending.length) {
-        const count = Math.min(pending.length, 8)
+        const count = Math.min(pending.length, 24)
         const selected = Array.from({ length: count }, (_, index) => pending[(probeOffset + index) % pending.length])
         probeOffset = (probeOffset + count) % pending.length
         for (let i = 0; i < selected.length; i += 4) await Promise.all(selected.slice(i, i + 4).map((probe) => probe()))
@@ -953,9 +1010,12 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
       const [terminal] = matches
       const switched = await run(['terminal', 'switch', '--terminal', str(terminal.handle), '--json', ...environment])
       const focus = row(row(switched.result).focus)
-      const split = terminals.some((item) => item.tabId === terminal.tabId && item.leafId !== terminal.leafId)
+      // The 1.4.293 receipt identifies the exact CLI handle selected above, without activeLeafId.
+      const sameDestination = focus.worktreeId === terminal.worktreeId ||
+        (focus.worktreeId === undefined && focus.activeLeafId === terminal.leafId)
+      const sameLeaf = focus.activeLeafId === undefined || focus.activeLeafId === terminal.leafId
       return switched.ok && focus.navigated === true && focus.handle === terminal.handle && focus.tabId === terminal.tabId &&
-        (!split || focus.activeLeafId === terminal.leafId)
+        sameDestination && sameLeaf
         ? { ok: true } : { ok: false, message: 'Orca 未确认目标终端窗格，请在原工作区查看' }
     },
 

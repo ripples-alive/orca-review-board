@@ -161,3 +161,18 @@ test('a legacy retained snapshot remains renderable after a restart and leaves i
   assert.equal(show.cards[0].bucket, 'review')
   assert.equal(result.store.records.legacy.manualReopenAt, now)
 })
+
+test('a proven independent turn survives a stale pane edge from its completed dispatch', () => {
+  const parent = node('old-parent')
+  const independent = node('reentered', {
+    rawState: 'working', dispatchId: 'ended', scope: 'human:new', verifiedIndependentInput: true, inputRevision: 'new'
+  })
+  const { store } = reconcileSessions(emptyStore(), [parent, independent], options)
+  const stale = { ...independent, scope: 'lease-ended', verifiedIndependentInput: undefined, delegated: true }
+  const observed = edge(stale.id, parent.id, 'parent-pane', stale.scope)
+  const restored = restoreGraph(normalizeStore(JSON.parse(JSON.stringify(store))), [parent, stale], [observed], now, false)
+  assert.equal(restored.membership.get(stale.id)?.kind, 'root')
+  const reassigned = { ...stale, dispatchId: 'new-dispatch', scope: 'lease-new' }
+  const replacement = edge(stale.id, parent.id, 'assigned-delegator', reassigned.scope)
+  assert.equal(restoreGraph(store, [parent, reassigned], [replacement], now, false).membership.get(stale.id)?.kind, 'child')
+})

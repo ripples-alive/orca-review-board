@@ -18,6 +18,7 @@ export interface StoredSessionRecord {
   pendingReplyAt?: number | null
   pendingBaseUpdatedAt?: number | null
   pendingBaseReplyHash?: string | null
+  pendingBlockingFingerprint?: string | null
   /** Tracks a coordinator that emitted an interim progress update while child workers were still running. */
   waitingForChildren?: boolean
   waitingChildrenBaseUpdatedAt?: number | null
@@ -171,6 +172,7 @@ function clearPendingFields(): Pick<
   | 'pendingReplyAt'
   | 'pendingBaseUpdatedAt'
   | 'pendingBaseReplyHash'
+  | 'pendingBlockingFingerprint'
   | 'waitingForChildren'
   | 'waitingChildrenBaseUpdatedAt'
   | 'waitingChildrenBaseReplyHash'
@@ -180,6 +182,7 @@ function clearPendingFields(): Pick<
     pendingReplyAt: null,
     pendingBaseUpdatedAt: null,
     pendingBaseReplyHash: null,
+    pendingBlockingFingerprint: null,
     waitingForChildren: false,
     waitingChildrenBaseUpdatedAt: null,
     waitingChildrenBaseReplyHash: null,
@@ -207,7 +210,7 @@ export function restoreGraph(
     const live = nodes.get(previous.id)
     if (live) {
       if (previous.verifiedIndependentInput && previous.dispatchId === live.dispatchId && previous.worktreeId === live.worktreeId &&
-          !live.verifiedDelegatedInput && !observed.has(live.id)) {
+          !live.verifiedDelegatedInput && (live.dispatchId || !observed.has(live.id))) {
         nodes.set(live.id, { ...live, delegated: false, scope: previous.scope,
           verifiedIndependentInput: true, inputRevision: live.inputRevision ?? previous.inputRevision })
         continue
@@ -244,6 +247,16 @@ function descendantActivity(graph: ReviewGraph): Map<string, number> {
     }
   }
   return counts
+}
+
+function blockingFingerprint(session: LiveSession): string {
+  return hashText(JSON.stringify([session.rawState, session.stateStartedAt, session.inputRevision,
+    session.prompt?.trim(), hashText(session.lastAssistantMessage)]))
+}
+
+function isStaleBlock(session: LiveSession, record: StoredSessionRecord | undefined, now: number): boolean {
+  return isBlocked(session) && record?.pendingReplyAt != null && now - record.pendingReplyAt < QUICK_REPLY_GRACE_MS &&
+    record.pendingBlockingFingerprint === blockingFingerprint(session)
 }
 
 export function reconcileSessions(
@@ -316,7 +329,12 @@ export function reconcileSessions(
       continue
     }
 
-    // Rule A: Blocked / waiting always needs human attention immediately (even on a subordinate/delegated session).
+    // An accepted quick reply may precede the host's next status snapshot.
+    if (old && isStaleBlock(s, old, options.now)) {
+      nextRecords[s.id] = { ...old, ...metadata, ...promptMeta, lastSeenAt: options.now }
+      continue
+    }
+    // Rule A: A fresh blocked or waiting state needs human attention.
     if (s.rawState === 'blocked' || s.rawState === 'waiting') {
       const enteredReview = !old || old.bucket !== 'review'
       record = {
@@ -672,6 +690,7 @@ export function markCardWorking(
     pendingReplyAt: now,
     pendingBaseUpdatedAt: originalSession.updatedAt,
     pendingBaseReplyHash: baseReplyHash,
+    pendingBlockingFingerprint: isBlocked(originalSession) ? blockingFingerprint(originalSession) : null,
     waitingForChildren: false,
     waitingChildrenBaseUpdatedAt: null,
     waitingChildrenBaseReplyHash: null,
@@ -722,7 +741,8 @@ export function buildCards(
   store: PersistedReviewStore,
   sessions: readonly LiveSession[],
   hiddenWorkspaces: readonly string[],
-  graph: ReviewGraph = buildGraph(sessions)
+  graph: ReviewGraph = buildGraph(sessions),
+  now = Date.now()
 ): { cards: ReviewCard[]; workspaces: WorkspaceOption[]; counts: { review: number; working: number; done: number } } {
   const cards: ReviewCard[] = []
   const wsMap = new Map<string, WorkspaceOption>()
@@ -734,7 +754,8 @@ export function buildCards(
     if (!s || !visible(s)) continue
     const rec = store.records[id]
     const activeChildCount = Math.max(s.activeChildCount ?? 0, activity.get(id) ?? 0)
-    const needsDecision = isBlocked(s) && s.availability !== 'unknown'
+    const staleBlock = isStaleBlock(s, rec, now)
+    const needsDecision = isBlocked(s) && !staleBlock && s.availability !== 'unknown'
     const unavailable = s.availability === 'unknown' || s.availability === 'background' || isArchived(s)
     const bucket: ReviewBucket = needsDecision ? 'review' :
       activeChildCount > 0 ? 'working' : rec?.bucket ?? (isActive(s) ? 'working' : 'review')
@@ -752,13 +773,13 @@ export function buildCards(
       let into = item.into
       let parent = item.parent
       const show = visible(child) && !isArchived(child)
-      const card = show ? buildChildCard(child) : undefined
-      if (child.rawState === 'blocked' || child.rawState === 'waiting') {
-        if (!isArchived(child)) {
-          blockedChildCount += 1
-          if (card) blockedChildren.push({ id: child.id, title: child.title, state: child.rawState, navigable: !card.unavailable })
-          else if (parent) parent.blockedChildCount = (parent.blockedChildCount ?? 0) + 1
-        }
+      const displayedChild: LiveSession = isStaleBlock(child, store.records[child.id], now)
+        ? { ...child, rawState: 'working' } : child
+      const card = show ? buildChildCard(displayedChild) : undefined
+      if (!isArchived(child) && (displayedChild.rawState === 'blocked' || displayedChild.rawState === 'waiting')) {
+        blockedChildCount += 1
+        if (card) blockedChildren.push({ id: child.id, title: child.title, state: displayedChild.rawState, navigable: !card.unavailable })
+        else if (parent) parent.blockedChildCount = (parent.blockedChildCount ?? 0) + 1
       }
       if (card) {
         into.push(card)
@@ -777,7 +798,7 @@ export function buildCards(
     const key = workspaceKey(s)
     cards.push({
       id, sessionId: s.id, workspaceKey: key,
-      kind: s.kind, agent: s.agent, rawState: s.rawState, bucket,
+      kind: s.kind, agent: s.agent, rawState: staleBlock ? 'working' : s.rawState, bucket,
       needsDecision, activeChildCount, unavailable, children, blockedChildren, blockedChildCount,
       needsSummary: rec?.needsSummary === true,
       waitingForChildren: bucket === 'working' && (activeChildCount > 0 || Boolean(rec?.waitingForChildren)),

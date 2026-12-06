@@ -82,6 +82,7 @@ export interface BlockedChild {
 }
 
 export interface FocusState {
+  source?: 'surface' | 'navigation' | 'workspace' | null
   focusRevision: number
   workspaceKey: string | null
   focusedWorktreeId: string | null

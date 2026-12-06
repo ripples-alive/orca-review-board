@@ -24,6 +24,7 @@ import {
   Stack,
   Text,
   update,
+  type OrcaNode,
   type PanelContext
 } from 'orca'
 import type { BoardSnapshot, ChildTaskItem, ReviewCard, WorkspaceScopeSetting } from './protocol'
@@ -35,7 +36,8 @@ const board = atom<BoardSnapshot | null>(null)
 const loading = atom<boolean>(true)
 const workspaceFilter = atom<string>('workspaceFilter', ALL_WORKSPACES, { persist: 'plugin' })
 const lastSettingsScope = atom<WorkspaceScopeSetting | null>('lastSettingsScope', null, { persist: 'plugin' })
-const notice = atom<{ tone: 'success' | 'warning' | 'danger' | 'neutral'; text: string } | null>(null)
+type Notice = { tone: 'success' | 'warning' | 'danger' | 'neutral'; text: string }
+const notice = atom<Notice | null>(null)
 const replyingId = atom<string | null>(null)
 const replyDraft = atom<string>('')
 const busyIds = atom<Record<string, boolean>>({})
@@ -46,6 +48,7 @@ const sendingReplyId = atom<string | null>(null)
 const pendingOpen = atom<{ id: string; requestId: string; baseRevision: number; workspaceKey?: string } | null>(null)
 let openSeq = 0
 let noticeTimer: ReturnType<typeof setTimeout> | undefined
+let panelSignal: AbortSignal | undefined
 const expandedUpdatedAt = atom<number>('expandedReplyAt', 0, { persist: 'workspace' })
 const expandedText = atom<string>('')
 const loadingDetail = atom<boolean>(false)
@@ -93,10 +96,12 @@ function findChild(children: readonly ChildTaskItem[], id: string | null): Child
   }
 }
 
-function clearNotice(): void {
-  if (noticeTimer) clearTimeout(noticeTimer)
+function showNotice(next: Notice | null, autoClearMs?: number): void {
+  clearTimeout(noticeTimer)
   noticeTimer = undefined
-  set(notice, null)
+  if (panelSignal?.aborted) return
+  set(notice, next)
+  if (next && autoClearMs) noticeTimer = setTimeout(() => showNotice(null), autoClearMs)
 }
 
 function reconcileTransientUi(snap: BoardSnapshot): void {
@@ -157,26 +162,26 @@ async function fetchBoard(refresh: boolean): Promise<void> {
   try {
     const snap = await plugin.request('board.get', { refresh })
     applySnapshot(snap)
-    if (refresh) clearNotice()
+    if (refresh) showNotice(null)
   } catch (err) {
-    set(notice, { tone: 'danger', text: `刷新失败：${(err as Error).message}` })
+    showNotice({ tone: 'danger', text: `刷新失败：${(err as Error).message}` })
     set(loading, false)
   }
 }
 
 async function handleComplete(id: string): Promise<void> {
-  clearNotice()
+  showNotice(null)
   setBusy(id, true)
   try {
     const res = await plugin.request('card.complete', { id })
     if (res.snapshot) applySnapshot(res.snapshot)
     if (res.ok) {
-      set(notice, null)
+      showNotice(null)
     } else {
-      set(notice, { tone: 'danger', text: res.message || '确认完成失败' })
+      showNotice({ tone: 'danger', text: res.message || '确认完成失败' })
     }
   } catch (err) {
-    set(notice, { tone: 'danger', text: `确认完成失败：${(err as Error).message}` })
+    showNotice({ tone: 'danger', text: `确认完成失败：${(err as Error).message}` })
   } finally {
     setBusy(id, false)
   }
@@ -188,12 +193,12 @@ async function handleReopen(id: string): Promise<void> {
     const res = await plugin.request('card.reopen', { id })
     if (res.snapshot) applySnapshot(res.snapshot)
     if (res.ok) {
-      set(notice, null)
+      showNotice(null)
     } else {
-      set(notice, { tone: 'danger', text: res.message || '移回待审失败' })
+      showNotice({ tone: 'danger', text: res.message || '移回待审失败' })
     }
   } catch (err) {
-    set(notice, { tone: 'danger', text: `移回待审失败：${(err as Error).message}` })
+    showNotice({ tone: 'danger', text: `移回待审失败：${(err as Error).message}` })
   } finally {
     setBusy(id, false)
   }
@@ -202,7 +207,7 @@ async function handleReopen(id: string): Promise<void> {
 async function handleOpen(card: ReviewCard | ChildTaskItem): Promise<void> {
   const { id } = card
   if (read(busyIds)[id] || card.unavailable) return
-  clearNotice()
+  showNotice(null)
   const expanded = read(expandedChildren)
   const open = Object.fromEntries(Object.entries(expanded).filter(([, value]) => value))
   if (Object.keys(open).length !== Object.keys(expanded).length) set(expandedChildren, open)
@@ -220,10 +225,10 @@ async function handleOpen(card: ReviewCard | ChildTaskItem): Promise<void> {
       }
     }
     if (res.kind !== 'superseded' && res.message) {
-      set(notice, { tone: res.kind === 'workspace-only' ? 'neutral' : 'warning', text: res.message })
+      showNotice({ tone: res.kind === 'workspace-only' ? 'neutral' : 'warning', text: res.message })
     }
   } catch (err) {
-    if (requestId === String(openSeq)) set(notice, { tone: 'warning', text: `打开对话失败：${String(err)}` })
+    if (requestId === String(openSeq)) showNotice({ tone: 'warning', text: `打开对话失败：${String(err)}` })
   } finally {
     if (read(pendingOpen)?.requestId === requestId) set(pendingOpen, null)
     setBusy(id, false)
@@ -231,7 +236,7 @@ async function handleOpen(card: ReviewCard | ChildTaskItem): Promise<void> {
 }
 
 async function handleToggleDetail(card: ReviewCard): Promise<void> {
-  clearNotice()
+  showNotice(null)
   if (read(expandedId) === card.id) {
     detailSeq += 1
     set(expandedId, null)
@@ -265,33 +270,38 @@ async function showDetail(card: ReviewCard): Promise<void> {
   }
 }
 
-async function handleSendReply(id: string): Promise<void> {
-  const text = read(replyDraft).trim()
-  if (!text || read(busyIds)[id]) return
-  clearNotice()
+async function handleSendReply(id: string, value = read(replyDraft)): Promise<void> {
+  const text = value.trim()
+  const signal = panelSignal
+  if (!text || read(busyIds)[id] || signal?.aborted) return
+  set(replyDraft, value)
+  showNotice(null)
   set(sendingReplyId, id)
   setBusy(id, true)
   try {
     const res = await plugin.request('card.reply', { id, text })
+    if (signal?.aborted) return
     if (res.snapshot) applySnapshot(res.snapshot)
     if (res.ok) {
       set(replyingId, null)
       set(replyDraft, '')
       if (read(pendingOpen)?.id === id) set(pendingOpen, null)
-      set(notice, { tone: 'success', text: '已发送回复，已移入「进行中」' })
-      noticeTimer = setTimeout(clearNotice, 3000)
+      showNotice({ tone: 'success', text: '已发送回复，已移入「进行中」' }, 3000)
     } else {
-      set(notice, { tone: 'danger', text: res.message || '发送回复失败' })
+      showNotice({ tone: 'danger', text: res.message || '发送回复失败' })
     }
   } catch (err) {
-    set(notice, { tone: 'danger', text: `发送回复失败：${(err as Error).message}` })
+    if (!signal?.aborted) showNotice({ tone: 'danger', text: `发送回复失败：${(err as Error).message}` })
   } finally {
-    set(sendingReplyId, null)
-    setBusy(id, false)
+    if (!signal?.aborted) {
+      set(sendingReplyId, null)
+      setBusy(id, false)
+    }
   }
 }
 
 export function setup(ctx: PanelContext): void {
+  panelSignal = ctx.signal
   ctx.subscriptions.push(
     plugin.on('board.changed', (snap) => {
       applySnapshot(snap)
@@ -302,7 +312,7 @@ export function setup(ctx: PanelContext): void {
     if (card && !ctx.signal.aborted) void showDetail(card)
   })
   ctx.signal.addEventListener('abort', () => {
-    if (noticeTimer) clearTimeout(noticeTimer)
+    if (panelSignal === ctx.signal) showNotice(null)
   }, { once: true })
 }
 
@@ -333,16 +343,17 @@ function OpenButton({ card, active, working }: { card: ReviewCard | ChildTaskIte
   )
 }
 
-function ChildDrawer({ id, children, blockedCount, activeId, parentWorkspace, working, showCount = true }: {
+function ChildDrawer({ id, children, blockedCount, activeId, parentWorkspace, onTintedSurface, showCount = true, trailing }: {
   id: string
   children: readonly ChildTaskItem[]
   blockedCount: number
   activeId: string | null
   parentWorkspace: string
-  working: boolean
+  onTintedSurface: boolean
   showCount?: boolean
+  trailing?: OrcaNode
 }) {
-  if (!children.length && !blockedCount) return null
+  if (!children.length && !(blockedCount && showCount) && !trailing) return null
   const expanded = read(expandedChildren)[id] ?? Boolean(findChild(children, activeId))
   const sorted = [...children].sort((a, b) => Number(b.needsDecision) - Number(a.needsDecision) ||
     Number(b.id === activeId) - Number(a.id === activeId) ||
@@ -358,13 +369,14 @@ function ChildDrawer({ id, children, blockedCount, activeId, parentWorkspace, wo
               tone={blockedCount ? 'danger' : 'neutral'}
               disabled={Boolean(read(busyIds)[id])}
               onPress={() => {
-                clearNotice()
+                showNotice(null)
                 update(expandedChildren, (prev) => ({ ...prev, [id]: !expanded }))
               }}>
-              {expanded ? `收起子任务（${children.length}）` : blockedCount ? '查看阻塞' : `子任务（${children.length}）`}
+              {expanded ? `收起子任务（${children.length}）` : blockedCount ? `查看阻塞（${blockedCount}/${children.length}）` : `子任务（${children.length}）`}
             </Button>
           </Box>
         ) : null}
+        {trailing}
       </Row>
       {expanded ? (
         <Box direction="row" gap="xs" align="stretch">
@@ -380,7 +392,7 @@ function ChildDrawer({ id, children, blockedCount, activeId, parentWorkspace, wo
               return (
                 <Box key={child.id} direction="column" gap="xs" padding="xs" radius="sm"
                   border={active ? 'accent' : child.needsDecision ? 'danger' : true}
-                  background={active ? 'accent' : child.needsDecision ? 'danger' : working ? 'card' : 'muted'}>
+                  background={active ? 'accent' : child.needsDecision ? 'danger' : onTintedSurface ? 'card' : 'muted'}>
                   <CardTitle title={child.title} status={status} tone={tone} working />
                   <Row align="center" gap="xs" justify="between">
                     <Box grow minWidth={0}>
@@ -388,13 +400,15 @@ function ChildDrawer({ id, children, blockedCount, activeId, parentWorkspace, wo
                         {workspace !== parentWorkspace ? `${child.workspace} · ` : ''}{agentLabel(child.agent)}
                       </Text>
                     </Box>
-                    {workspace === parentWorkspace && child.updatedAt > 0 ? <RelativeTime at={child.updatedAt} muted format="short" /> : null}
-                    {active && child.needsDecision ? <Badge tone="danger">阻塞</Badge> : null}
+                    {workspace === parentWorkspace && child.updatedAt > 0 ? (
+                      <Box shrink={false}><RelativeTime at={child.updatedAt} muted format="short" /></Box>
+                    ) : null}
+                    {active && child.needsDecision ? <Box shrink={false}><Badge tone="danger">阻塞</Badge></Box> : null}
                     <OpenButton card={child} active={active} working />
                   </Row>
                   <ChildDrawer id={child.id} children={child.children}
                     blockedCount={child.blockedChildCount ?? child.children.filter((item) => item.needsDecision).length}
-                    activeId={activeId} parentWorkspace={workspace} working={working} />
+                    activeId={activeId} parentWorkspace={workspace} onTintedSurface={onTintedSurface || active} />
                 </Box>
               )
             })}
@@ -405,8 +419,8 @@ function ChildDrawer({ id, children, blockedCount, activeId, parentWorkspace, wo
   )
 }
 
-function RootCardView({ card, showLastReply, activeId }: {
-  card: ReviewCard; showLastReply: boolean; activeId: string | null
+function RootCardView({ card, showLastReply, activeId, workspaceAligned = false }: {
+  card: ReviewCard; showLastReply: boolean; activeId: string | null; workspaceAligned?: boolean
 }) {
   const busy = Boolean(read(busyIds)[card.id])
   const replying = read(replyingId) === card.id && !card.unavailable
@@ -416,7 +430,7 @@ function RootCardView({ card, showLastReply, activeId }: {
   const childActive = Boolean(findChild(card.children ?? [], activeId))
   const blockedCount = card.blockedChildCount ?? 0
   const displayTime = card.reviewSinceAt ?? card.updatedAt
-  const status = active ? '正在查看' : card.unavailable ? '会话暂不可用' : card.needsDecision ? '需你拍板' :
+  const status = active ? workspaceAligned ? '当前工作区' : '正在查看' : card.unavailable ? '会话暂不可用' : card.needsDecision ? '需你拍板' :
     working ? blockedCount ? `${blockedCount} 个子任务阻塞` : card.activeChildCount ?
       `等 ${card.activeChildCount} 个子任务` : card.waitingForChildren ? '子任务收尾中' : '运行中' : card.needsSummary ? '待确认收尾' : '待审查'
   const tone = active ? 'accent' : card.unavailable ? 'warning' : card.needsDecision || (working && blockedCount) ?
@@ -432,7 +446,7 @@ function RootCardView({ card, showLastReply, activeId }: {
         {active && card.needsSummary && !card.needsDecision ? <Box shrink={false}><Badge tone="warning">待确认收尾</Badge></Box> : null}
         <Box grow minWidth={0}><Text size="xs" muted truncate>{card.workspace} · {agentLabel(card.agent)}</Text></Box>
         {displayTime > 0 ? <Box shrink={false}><RelativeTime at={displayTime} format="short" muted /></Box> : null}
-        {working && !card.unavailable && !card.children?.length ? <OpenButton card={card} active={active} working /> : null}
+        {working && !card.unavailable && !card.children?.length ? <OpenButton card={card} active={active && !workspaceAligned} working /> : null}
       </Row>
 
       {!working && !card.unavailable && showLastReply && (expanded || card.replyPreview) ? (
@@ -447,20 +461,21 @@ function RootCardView({ card, showLastReply, activeId }: {
 
       <ChildDrawer id={card.id} children={card.children ?? []} blockedCount={blockedCount}
         activeId={activeId} parentWorkspace={card.workspaceKey || card.workspace}
-        working={working && !active} showCount={!working || active || card.unavailable} />
+        onTintedSurface={working || active} showCount={Boolean(!working || active || card.unavailable)}
+        trailing={working && card.children?.length && !card.unavailable ? <OpenButton card={card} active={active && !workspaceAligned} working /> : null} />
 
       {card.unavailable && !card.activeChildCount ? (
         <Button size="xs" variant="outline" disabled={busy} onPress={() => handleComplete(card.id)}>归档记录</Button>
       ) : !working ? (
-        <Row gap="xs" align="center">
+        <Row gap="xs" align="center" wrap>
           {!card.needsDecision && !card.activeChildCount ? (
             <Button size="xs" tone="success" variant="solid" icon="check" disabled={busy}
               onPress={() => handleComplete(card.id)}>确认完成</Button>
           ) : null}
-          <OpenButton card={card} active={active} working={false} />
+          <OpenButton card={card} active={active && !workspaceAligned} working={false} />
           {!card.unavailable && card.kind === 'chat' ? (
             <Button size="xs" variant="ghost" icon="edit" disabled={busy || Boolean(read(sendingReplyId))} onPress={() => {
-              clearNotice()
+              showNotice(null)
               set(replyingId, replying ? null : card.id)
               set(replyDraft, '')
             }}>{replying ? '收起' : '回复'}</Button>
@@ -471,15 +486,14 @@ function RootCardView({ card, showLastReply, activeId }: {
             </Button>
           ) : null}
         </Row>
-      ) : card.children?.length && !card.unavailable ? (
-        <Row justify="end"><OpenButton card={card} active={active} working /></Row>
       ) : null}
 
       {replying ? (
-        <Box direction="row" gap="xs" align="center" background={active ? 'card' : undefined} radius="sm">
+        <Box direction="row" gap="xs" align="center" background={active ? 'card' : undefined} radius="sm"
+          padding={active ? 'xs' : undefined} border={active || undefined}>
           <Box grow minWidth={0}>
             <Input label="快捷回复" labelHidden placeholder="输入回复，回车发送" value={read(replyDraft)}
-              disabled={busy} onChange={(value) => set(replyDraft, value)} onSubmit={() => handleSendReply(card.id)} />
+              disabled={busy} onChange={(value) => set(replyDraft, value)} onSubmit={(value) => handleSendReply(card.id, value)} />
           </Box>
           <Box shrink={false}>
             <Button size="xs" tone="accent" variant="solid" disabled={busy || !read(replyDraft).trim()}
@@ -547,12 +561,26 @@ export default function Panel() {
     : validFilter === ALL_WORKSPACES ? null : validFilter
   const workspaceLabel = data.workspaces.find((item) => item.key === effectiveWorkspace)?.name || effectiveWorkspace
 
-  const visibleCards = effectiveWorkspace
-    ? data.cards.filter((c) => c.workspaceKey === effectiveWorkspace ||
-      (validFilter === FOCUSED_WORKSPACE && !data.focus?.workspaceKey ? c.workspace === effectiveWorkspace :
-        !c.workspaceKey && c.workspace === effectiveWorkspace))
-    : data.cards
-  const activeId = read(pendingOpen)?.id ?? (data.focus?.focusedSessionId || data.focus?.activeCardId || null)
+  const follow = validFilter === FOCUSED_WORKSPACE
+  const matchesWorkspace = (card: Pick<ReviewCard, 'workspace' | 'workspaceKey'>) =>
+    card.workspaceKey === effectiveWorkspace ||
+    ((follow && !data.focus?.workspaceKey) || !card.workspaceKey) && card.workspace === effectiveWorkspace
+  const visibleCards = effectiveWorkspace ? data.cards.filter((card) => {
+    if (matchesWorkspace(card)) return true
+    if (!follow) return false
+    if (data.focus?.focusedSessionId && card.id === data.focus.activeCardId) return true
+    const descendants = [...(card.children ?? [])]
+    while (descendants.length) {
+      const child = descendants.pop()
+      if (!child) continue
+      if (child.id === data.focus?.focusedSessionId || matchesWorkspace(child)) return true
+      descendants.push(...child.children)
+    }
+    return false
+  }) : data.cards
+  const optimistic = read(pendingOpen)
+  const activeId = optimistic?.id ?? (data.focus?.focusedSessionId || data.focus?.activeCardId || null)
+  const workspaceAligned = !optimistic && data.focus?.source === 'workspace'
 
   const reviewCards = visibleCards.filter((c) => c.bucket === 'review')
   const workingCards = visibleCards.filter((c) => c.bucket === 'working')
@@ -567,7 +595,8 @@ export default function Panel() {
           {workingCards.length > 0 ? <Badge tone="accent">进行中 {workingCards.length}</Badge> : null}
         </Row>
         <Row gap="xs" align="center">
-        {data.warnings?.length ? <IconButton icon="warning" label="同步提示" size="xs" tone="warning"
+        {data.warnings?.length ? <IconButton icon="warning" label="同步提示" size="xs"
+          tooltip={`${data.warnings.length} 条同步提示`} tone={data.unresolvedBlocked?.length ? 'danger' : 'warning'}
           variant="ghost" onPress={() => update(showingWarnings, (show) => !show)} /> : null}
         <IconButton
           icon="refresh"
@@ -588,7 +617,7 @@ export default function Panel() {
         onChange={(val) => {
           set(workspaceFilter, val)
           set(pendingOpen, null)
-          clearNotice()
+          showNotice(null)
         }}
       />
 
@@ -620,10 +649,11 @@ export default function Panel() {
       ) : null}
 
       {msg ? (
-        <Callout tone={msg.tone} icon={msg.tone === 'danger' ? 'error' : msg.tone === 'success' ? 'check' : 'info'}>
+        <Callout tone={msg.tone} icon={msg.tone === 'danger' ? 'error' : msg.tone === 'success' ? 'check' : msg.tone === 'warning' ? 'warning' : 'info'}>
           <Row justify="between" align="center" gap="xs">
-            <Text size="xs">{msg.text}</Text>
-            <IconButton icon="close" label="关闭提示" size="xs" variant="ghost" onPress={clearNotice} />
+            <Box grow minWidth={0}><Text size="xs">{msg.text}</Text></Box>
+            <Box shrink={false}><IconButton icon="close" label="关闭提示" size="xs" variant="ghost"
+              onPress={() => showNotice(null)} /></Box>
           </Row>
         </Callout>
       ) : null}
@@ -655,7 +685,7 @@ export default function Panel() {
         ) : (
           <Stack gap="xs">
             {reviewCards.map((card) => (
-              <RootCardView key={card.id} card={card} showLastReply={data.settings.showLastReply} activeId={activeId} />
+              <RootCardView key={card.id} card={card} showLastReply={data.settings.showLastReply} activeId={activeId} workspaceAligned={workspaceAligned} />
             ))}
           </Stack>
         )}
@@ -678,7 +708,7 @@ export default function Panel() {
         ) : (
           <Stack gap="xs">
             {workingCards.map((card) => (
-              <RootCardView key={card.id} card={card} showLastReply={false} activeId={activeId} />
+              <RootCardView key={card.id} card={card} showLastReply={false} activeId={activeId} workspaceAligned={workspaceAligned} />
             ))}
           </Stack>
         )}
@@ -698,17 +728,15 @@ export default function Panel() {
                   const isBusy = Boolean(read(busyIds)[card.id])
                   return (
                     <Row key={card.id} justify="between" align="center" gap="xs">
-                      <Stack gap="none">
-                        <Text size="xs" truncate>
-                          {card.title}
-                        </Text>
-                        <Text size="xs" muted>
-                          {card.workspace} / {agentLabel(card.agent)}
-                        </Text>
-                      </Stack>
-                      <Button size="xs" variant="ghost" disabled={isBusy || card.unavailable} onPress={() => handleReopen(card.id)}>
-                        移回待审
-                      </Button>
+                      <Box grow minWidth={0} direction="column" gap="none">
+                        <Text size="xs" truncate>{card.title}</Text>
+                        <Text size="xs" muted truncate>{card.workspace} / {agentLabel(card.agent)}</Text>
+                      </Box>
+                      <Box shrink={false}>
+                        <Button size="xs" variant="ghost" disabled={isBusy || card.unavailable} onPress={() => handleReopen(card.id)}>
+                          移回待审
+                        </Button>
+                      </Box>
                     </Row>
                   )
                 })}
