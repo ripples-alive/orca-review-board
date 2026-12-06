@@ -5,7 +5,7 @@ import path from 'node:path'
 import type { LiveSession, RawAgentState } from './protocol'
 
 import { hashText } from './state'
-import { sessionKey, type Availability, type Coverage, type ParentEdge, type Source } from './graph'
+import { isActive, sessionKey, type Availability, type Coverage, type ParentEdge, type Source } from './graph'
 
 export interface SessionCatalog {
   sessions: LiveSession[]
@@ -786,6 +786,18 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
         return home ? sessionKey(host, formatSessionRef(home)) : undefined
       }
 
+      function questionFromWorker(sender: string | undefined): boolean {
+        if (!sender) return false
+        const previous = prior.get(sender)?.edge
+        return ownersById.has(sender) || edges.some((edge) => edge.child === sender) ||
+          Boolean(previous && previous.scope === sessions.get(sender)?.scope)
+      }
+
+      function envelopeHandle(envelope: InterAgentPrompt): string {
+        return envelope.fromHandleRaw.match(/\(([^()]*)\)\s*$/)?.[1]?.trim() || envelope.fromHandleRaw
+      }
+
+      const unresolvedMail = new Map<string, string>()
       const alreadyAssigned = new Set(edges.map((edge) => edge.child))
       const independentTurns = new Map<string, string>()
       for (const session of sessions.values()) {
@@ -826,10 +838,14 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
         }
         if (!envelope || !DIRECT_MAIL.has(envelope.mailType) || alreadyAssigned.has(s.id) ||
             (old?.humanReplyAt && !old.edge)) continue
-        const wasDelegated = Boolean(s.delegated)
         const hasNativeSender = /(?:^|[ (])(?:orca_session_id:|bot:|run:|dispatch:|structworker_)[^ )]+/i
           .test(envelope.fromHandleRaw)
-        if (hasNativeSender) s.delegated = true
+        const question = envelope.mailType === 'question'
+        if (question && questionFromWorker(fromHandle(host, envelopeHandle(envelope)))) {
+          mailProofs.delete(s.id)
+          continue
+        }
+        if (hasNativeSender) unresolvedMail.set(s.id, envelope.mailType)
         if (mailProofs.get(s.id)?.key === key) continue
         pending.push(async () => {
           const transcript = await history(s)
@@ -841,28 +857,31 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
               !previousText.startsWith('You are working inside Orca, a multi-agent IDE.') &&
               !transcript.slice(transcript.indexOf(previousUser) + 1, transcript.indexOf(latestUser))
                 .some((item) => item.kind === 'message' && item.role === 'assistant' && str(item.text).trim())) {
-            s.delegated = wasDelegated
+            unresolvedMail.delete(s.id)
             return
           }
           const input = str(latestUser?.text)
           if (!inputMatchesPreview(input, prompt, hasNativeSender)) {
             if (s.botName && input && !parseInterAgentPrompt(input) && latestUser?.source !== 'agent') {
-              s.delegated = wasDelegated
+              unresolvedMail.delete(s.id)
             }
             return
           }
           const full = parseInterAgentPrompt(input)
           if (!full) return
+          if (question && questionFromWorker(await resolveMailHandle(host, envelopeHandle(full)))) {
+            unresolvedMail.delete(s.id)
+            return
+          }
           if (!full.replyMessageId && full.body.includes('[Reply:') && full.body.includes('─'.repeat(60))) {
-            s.delegated = wasDelegated
+            unresolvedMail.delete(s.id)
             return
           }
           const message = full.replyMessageId ? delegatedMailById.get(full.replyMessageId) : undefined
           const identifiesSender = (m: RawInboxMessage) => {
             const sender = m.from_handle.toLowerCase()
-            const envelope = full.fromHandleRaw.toLowerCase()
-            const parenthesis = envelope.match(/\(([^()]*)\)\s*$/)?.[1]?.trim()
-            return Boolean(sender && (envelope === sender || parenthesis === sender))
+            return Boolean(sender && (full.fromHandleRaw.toLowerCase() === sender ||
+              envelopeHandle(full).toLowerCase() === sender))
           }
           let candidates = message ? [message] : full.replyMessageId ? [] :
             possibleMail.filter((m) => m.type === full.mailType && identifiesSender(m))
@@ -891,9 +910,14 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
             ])
             const senderPane = fromPane(host, m.sender_pane_key)
             if (recipient !== s.id || !sender || sender === recipient || (senderPane && senderPane !== sender)) continue
-            // A question alone cannot decide which end is the parent of a previously assigned coordinator.
-            if (m.type === 'question' && (!senderPane || senderPane !== sender ||
-                ownersById.has(sender) || edges.some((edge) => edge.child === sender))) continue
+            // An upstream question must neither create a reverse edge nor hide the recipient.
+            if (m.type === 'question') {
+              if (questionFromWorker(sender)) {
+                unresolvedMail.delete(s.id)
+                continue
+              }
+              if (senderPane !== sender) continue
+            }
             verified.set(m.id, sender)
           }
           if (verified.size !== 1 || !s.scope) return
@@ -935,7 +959,18 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
           s.verifiedDelegatedInput = true
           s.inputRevision = mailProof.message
           addEdge(s, mailProof.parent, 'addressed-mail', mailProof.message)
+          unresolvedMail.delete(s.id)
         }
+      }
+      // A question with missing evidence cannot invalidate a known active coordinator.
+      const activeCoordinators = new Set(edges.flatMap((edge) => {
+        const child = sessions.get(edge.child)
+        return child && isActive(child) ? [edge.parent] : []
+      }))
+      for (const [id, type] of unresolvedMail) {
+        const session = sessions.get(id)
+        if (session && !session.verifiedIndependentInput &&
+            !(type === 'question' && activeCoordinators.has(id))) session.delegated = true
       }
       for (const proofs of [inputProofs, mailProofs]) {
         for (const id of proofs.keys()) if (!sessions.has(id)) proofs.delete(id)

@@ -2,6 +2,7 @@ import { assert, test } from 'orca/testing'
 import { createOrcaCliAdapter, findChatElementsInTree, formatSessionRef, verifyDispatchInput, type OrcaJsonRunner } from './orcaCli'
 import { buildGraph } from './graph'
 import type { LiveSession } from './protocol'
+import { buildCards, emptyStore, reconcileSessions } from './state'
 
 const root = '10000000-0000-4000-8000-000000000001'
 const child = '10000000-0000-4000-8000-000000000002'
@@ -427,4 +428,63 @@ test('a finished verified mail turn yields to a later independent timestamp-free
   const scan = await adapter.scan([{ session: old, edge }])
   assert.equal(scan.sessions.find((item) => item.id === id)?.verifiedIndependentInput, true)
   assert.equal(buildGraph(scan.sessions, scan.edges, [edge]).membership.get(id)?.kind, 'root')
+})
+
+test('an uphill question preserves the coordinator tree with or without its inbox row', async () => {
+  const coordinator = formatSessionRef(root)
+  const worker = formatSessionRef(child)
+  const resource = { ownerDispatchId: dispatch, endpointIncarnation: `structured:${child}`, terminalHandle: handle }
+  const cases = [
+    { sender: worker, inbox: true, state: 'waiting' },
+    { sender: `dispatch:${dispatch}`, inbox: false, state: 'working' },
+    { sender: formatSessionRef(other), inbox: false, state: 'blocked' }
+  ]
+  for (const sample of cases) {
+    const id = 'msg_question'
+    const body = '请确认是否继续提交。'
+    const input = [
+      `──── From: ${sample.sender} (question) ────`, body,
+      `[Reply: orca orchestration reply --id ${id} --from ${coordinator} --body '...']`, '─'.repeat(60)
+    ].join('\n')
+    const adapter = createOrcaCliAdapter(async (args) => {
+      switch (argsKey(args)) {
+        case 'worktree ps': return found({ worktrees: [
+          { worktreeId: 'bot-wt', bot: 'assistant', agents: [
+            { ...agent(root), prompt: input.slice(0, 200), stateStartedAt: now }
+          ] },
+          { worktreeId: 'wt-1', agents: [{ ...agent(child), parentPaneKey: `pane-${root}` }] }
+        ] })
+        case 'bot chats': return found({ chats: [{ home: true, closed: false, id: root }] })
+        case 'orchestration worker-list': return found({ page: { nextCursor: null }, workers: [{
+          dispatchId: dispatch, taskId: task, runId, dispatchStatus: 'dispatched',
+          terminalState: 'active', agentTerminalHandle: handle, resource
+        }] })
+        case 'orchestration worker-show': return { ok: false }
+        case 'orchestration task-list': return found({ tasks: [] })
+        case 'orchestration run-list': return found({ runs: [{ id: runId, coordinator_handle: coordinator }], nextCursor: null })
+        case 'orchestration inbox': return found({ messages: sample.inbox ? [{
+          id, type: 'question', from_handle: sample.sender, to_handle: coordinator, sender_pane_key: childPane,
+          delivered_at: '2026-01-05 10:00:00', run_id: runId, body
+        }] : Array.from({ length: args.includes('--terminal') ? 100 : 1000 }, () => ({ type: 'status' })) })
+        case 'agent read': return args.includes(coordinator) ?
+          found({ orcaSessionId: root, entries: [
+            { kind: 'message', role: 'user', text: '请推进任务。' },
+            { kind: 'message', role: 'assistant', text: '已启动工作者。' },
+            { kind: 'message', role: 'user', text: input }
+          ] }) : found({ orcaSessionId: child, entries: [] })
+        default: return fallback(args, [
+          agent(root, { worktreeId: 'bot-wt', repo: 'Bots', workspace: 'assistant' }), agent(child, { state: sample.state })
+        ])
+      }
+    })
+    const scan = await adapter.scan()
+    const graph = buildGraph(scan.sessions, scan.edges)
+    assert.deepEqual(graph.membership.get(coordinator), { kind: 'root' }, sample.sender)
+    assert.deepEqual(graph.membership.get(worker), { kind: 'child', parent: coordinator, root: coordinator })
+    const { store } = reconcileSessions(emptyStore(), scan.sessions, { now, seedExistingDoneOnFirstRun: true }, graph)
+    const view = buildCards(store, scan.sessions, [], graph)
+    assert.deepEqual(view.counts, { review: 0, working: 1, done: 0 })
+    assert.equal(view.cards[0].children?.[0].rawState, sample.state)
+    assert.equal(view.cards[0].blockedChildCount, Number(sample.state !== 'working'))
+  }
 })

@@ -361,7 +361,7 @@ function ChildDrawer({ id, children, blockedCount, activeId, parentWorkspace, on
     Number(a.rawState === 'done') - Number(b.rawState === 'done') || b.updatedAt - a.updatedAt)
   return (
     <Stack gap="xs">
-      <Row gap="xs" align="center" justify="between">
+      <Row gap="xs" align="center" justify="between" wrap>
         {blockedCount > 0 && showCount ? <Box shrink={false}><Badge tone="danger">{blockedCount} 个子任务阻塞</Badge></Box> : null}
         {children.length > 0 ? (
           <Box shrink={false}>
