@@ -35,7 +35,7 @@ const board = atom<BoardSnapshot | null>(null)
 const loading = atom<boolean>(true)
 const workspaceFilter = atom<string>('workspaceFilter', ALL_WORKSPACES, { persist: 'plugin' })
 const lastSettingsScope = atom<WorkspaceScopeSetting | null>('lastSettingsScope', null, { persist: 'plugin' })
-const notice = atom<{ tone: 'success' | 'warning' | 'danger' | 'neutral'; text: string } | null>(null)
+const notice = atom<{ tone: 'success' | 'warning' | 'danger' | 'neutral'; text: string; cardId?: string } | null>(null)
 const warningsExpanded = atom<boolean>(false)
 const replyingId = atom<string | null>(null)
 const replyDraft = atom<string>('')
@@ -158,13 +158,13 @@ async function handleOpen(id: string): Promise<void> {
   try {
     const res = await plugin.request('card.open', { id })
     if (res.snapshot) applySnapshot(res.snapshot)
-    if (res.message) {
-      set(notice, { tone: res.ok ? 'neutral' : 'warning', text: res.message })
-    } else if (res.ok) {
+    if (res.message || !res.ok) {
+      set(notice, { cardId: id, tone: res.ok ? 'neutral' : 'warning', text: res.message || 'Orca 未能打开目标对话' })
+    } else {
       set(notice, null)
     }
   } catch (err) {
-    set(notice, { tone: 'danger', text: `打开工作区失败：${(err as Error).message}` })
+    set(notice, { cardId: id, tone: 'danger', text: `打开对话失败：${(err as Error).message}` })
   } finally {
     setBusy(id, false)
   }
@@ -228,6 +228,19 @@ export function setup(ctx: PanelContext): void {
     })
   )
   void fetchBoard(true)
+}
+
+function NoticeBanner({ cardId }: { cardId?: string }) {
+  const msg = read(notice)
+  if (!msg || (cardId && msg.cardId !== cardId)) return null
+  return (
+    <Callout tone={msg.tone} icon={msg.tone === 'danger' ? 'error' : msg.tone === 'success' ? 'check' : 'info'}>
+      <Row justify="between" align="center" gap="xs">
+        <Text size="xs">{msg.text}</Text>
+        <IconButton icon="close" label="关闭提示" size="xs" variant="ghost" onPress={() => set(notice, null)} />
+      </Row>
+    </Callout>
+  )
 }
 
 function ReviewCardView({
@@ -348,6 +361,7 @@ function ReviewCardView({
         ) : null}
       </Row>
 
+      <NoticeBanner cardId={card.id} />
       {isReplying ? (
         <Row gap="xs" align="center">
           <Box grow>
@@ -409,6 +423,7 @@ function WorkingCardView({ card }: { card: ReviewCard }) {
           去查看
         </Button>
       </Row>
+      <NoticeBanner cardId={card.id} />
     </Box>
   )
 }
@@ -532,14 +547,7 @@ export default function Panel() {
         </Callout>
       ) : null}
 
-      {msg ? (
-        <Callout tone={msg.tone} icon={msg.tone === 'danger' ? 'error' : msg.tone === 'success' ? 'check' : 'info'}>
-          <Row justify="between" align="center" gap="xs">
-            <Text size="xs">{msg.text}</Text>
-            <IconButton icon="close" label="关闭提示" size="xs" variant="ghost" onPress={() => set(notice, null)} />
-          </Row>
-        </Callout>
-      ) : null}
+      {msg && !visibleCards.some((card) => card.id === msg.cardId && card.bucket !== 'done') ? <NoticeBanner /> : null}
 
       <Stack gap="sm">
         <Row justify="between" align="center">

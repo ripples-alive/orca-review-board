@@ -1,6 +1,6 @@
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { LiveSession } from './protocol'
-import type { FocusNativeChatOptions, OrcaCliAdapter } from './orcaCli'
+import type { OrcaCliAdapter } from './orcaCli'
 import * as workerModule from './worker'
 
 afterEach(() => {
@@ -12,19 +12,16 @@ function makeMockCli(sessionsRef: { list: LiveSession[] }): OrcaCliAdapter & {
   focused: string[]
   focusedBots: { botName: string; sessionId: string }[]
   focusedTabs: string[]
-  focusedTabOptions: (FocusNativeChatOptions | undefined)[]
 } {
   const sentReplies: { id: string; text: string }[] = []
   const focused: string[] = []
   const focusedBots: { botName: string; sessionId: string }[] = []
   const focusedTabs: string[] = []
-  const focusedTabOptions: (FocusNativeChatOptions | undefined)[] = []
   return {
     sentReplies,
     focused,
     focusedBots,
     focusedTabs,
-    focusedTabOptions,
     hasCompleteSessionList: () => true,
     async getSessionLocation(id) {
       return sessionsRef.list.some((s) => s.id === id) ? 'located' : 'unknown'
@@ -40,10 +37,11 @@ function makeMockCli(sessionsRef: { list: LiveSession[] }): OrcaCliAdapter & {
       focusedBots.push({ botName, sessionId })
       return { ok: true }
     },
-    async focusNativeChatTab(title, options) {
-      focusedTabs.push(title)
-      focusedTabOptions.push(options)
-      return { ok: true, via: 'tab' }
+    async focusChatSession(session, workspace) {
+      await workspace.open()
+      if (!await workspace.isFocused()) return { ok: false }
+      focusedTabs.push(session.title)
+      return { ok: true }
     },
     async sendReply(s, text) {
       sentReplies.push({ id: s.id, text })
@@ -56,7 +54,7 @@ function makeMockCli(sessionsRef: { list: LiveSession[] }): OrcaCliAdapter & {
   }
 }
 
-test('worker transitions working -> review, supports complete/reopen/reply, and opens folder workspace natively', async () => {
+test('worker transitions preserve review and map a CLI worktree ID to the host workspace identity', async () => {
   const sessionsRef: { list: LiveSession[] } = {
     list: [
       {
@@ -64,7 +62,7 @@ test('worker transitions working -> review, supports complete/reopen/reply, and 
         kind: 'chat',
         agent: 'antigravity',
         rawState: 'working',
-        worktreeId: 'wt-frontend',
+        worktreeId: 'project-id::/tmp/web-client',
         workspace: '前端改版',
         repo: 'web-client',
         paneKey: 'p1',
@@ -79,10 +77,10 @@ test('worker transitions working -> review, supports complete/reopen/reply, and 
 
   const host = mockHost({
     results: {
-      'workspace.readContext': { workspaceId: 'wt-frontend', branch: '', displayName: '前端改版', terminals: [] },
+      'workspace.readContext': { workspaceId: 'identity:wt2:local:frontend', branch: '', displayName: '前端改版', terminals: [] },
       'workspace.list': {
         workspaces: [
-          { id: 'wt-frontend', kind: 'folder', name: '前端改版', project: 'web-client', path: '/tmp/web-client', branch: null, hostId: 'local' }
+          { id: 'identity:wt2:local:frontend', kind: 'worktree', name: '前端改版', project: 'web-client', projectId: 'project-id', path: '/tmp/web-client', branch: null, hostId: 'local' }
         ],
         truncated: false
       },
@@ -110,7 +108,6 @@ test('worker transitions working -> review, supports complete/reopen/reply, and 
   assert.equal(openRes.message, undefined)
   assert.equal(worker.host.callsOf('workspace.open').length, 1)
   assert.deepEqual(cli.focusedTabs, ['首页导航改版'])
-  assert.deepEqual(cli.focusedTabOptions, [{ initialDelayMs: 180, session: sessionsRef.list[0] }])
 
   const snapAfterOpen = await worker.request('board.get', {})
   assert.equal(snapAfterOpen.cards[0].bucket, 'review')
@@ -325,7 +322,9 @@ test('unsafe chat focus does not fall through to another title or unscoped UI cl
       return { ok: false, error: '存在同名对话，请手动选择' }
     }
   })
-  const worker = await mountWorker(workerModule, { host: mockHost() })
+  const worker = await mountWorker(workerModule, { host: mockHost({
+    results: { 'workspace.list': { workspaces: [], truncated: false } }
+  }) })
   try {
     await worker.request('board.get', { refresh: true })
     const opened = await worker.request('card.open', { id: 'retained-1' })

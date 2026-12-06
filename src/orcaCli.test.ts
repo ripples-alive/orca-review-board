@@ -7,6 +7,7 @@ import {
   type OrcaJsonRunner
 } from './orcaCli'
 import type { LiveSession } from './protocol'
+import { emptyStore, reconcileSessions } from './state'
 
 const ROOT = '10000000-1111-4111-8111-000000000001'
 const CHILD = '20000000-1111-4111-8111-000000000002'
@@ -168,40 +169,125 @@ function baseline(args: string[], agents: unknown[] = []): { ok: boolean; result
   throw new Error(`Unexpected mock command: ${args.join(' ')}`)
 }
 
-test('focus checks the exact target workspace and refuses duplicate session titles without clicking', async () => {
-  const calls: string[][] = []
-  const duplicateTitle = 'Same title'
+test('a released top-level worker leaves review after its actual dispatch is verified, and a human follow-up returns', async () => {
+  const taskId = 'task_example'
+  const dispatchId = 'ctx_example'
+  const started = Date.parse('2026-01-01T00:00:00Z')
+  const completed = started + 60_000
+  const brief = [
+    'You are working inside Orca, a multi-agent IDE. You are a dispatched worker.',
+    `Your task ID is: ${taskId}`,
+    `Your Orca session ID is: orca_session_id:${CHILD}`,
+    `Finish under dispatch ${dispatchId}\n\n=== TASK ===\nReview the diff.`
+  ].join('\n')
+  const compactPrompt = `You are working inside Orca, a multi-agent IDE. Your task ID is: ${taskId} === TASK === Review the diff.`
+  let prompt = compactPrompt
+  let userInputs = [brief]
+  let now = completed
   const adapter = createOrcaCliAdapter(async (args) => {
-    calls.push(args)
-    if (args.slice(0, 2).join(' ') === 'worktree activate') return { ok: true, result: {} }
-    return baseline(args, [CHILD, OTHER].map((id) => ({ orcaSessionId: id, kind: 'chat', title: duplicateTitle, worktreeId: 'dev-id' })))
+    if (args[1] === 'ps') return { ok: true, result: { worktrees: [{ agents: [{ orcaSessionId: CHILD, prompt }] }] } }
+    if (args[1] === 'worker-list') return { ok: true, result: { workers: [
+      { taskId, dispatchId, runId: 'run_example', workerState: 'succeeded', resource: { endpointIncarnation: `structured:${CHILD}` } }
+    ], page: { hasMore: false } } }
+    if (args[1] === 'task-list') return { ok: true, result: { tasks: [{ id: taskId, spec: 'Review the diff.' }] } }
+    if (args[1] === 'worker-show') return { ok: true, result: { dispatch: {
+      id: dispatchId, taskId, assigneePaneKey: `structured-agent-session-${CHILD}:old-turn`,
+      dispatchedAt: new Date(started).toISOString(), completedAt: new Date(completed).toISOString()
+    } } }
+    if (args[1] === 'read') return { ok: true, result: { orcaSessionId: CHILD, entries: [
+      ...userInputs.map((text) => ({ kind: 'message', role: 'user', text }))
+    ] } }
+    return baseline(args, [{ orcaSessionId: CHILD, title: 'Child', state: 'done', updatedAt: now, lastAssistantMessage: String(now) }])
   })
-  await adapter.listSessions()
-  const focused = await adapter.focusChatSession!(session(CHILD, { title: duplicateTitle }))
-  assert.equal(focused.ok, false)
-  assert.match(focused.error || '', /同名/)
-  assert.equal(calls.some((args) => args[0] === 'computer'), false)
-  assert.deepEqual(calls.find((args) => args[1] === 'activate'), ['worktree', 'activate', '--worktree', 'id:dev-id', '--json'])
+  let store = reconcileSessions(emptyStore(), [session(CHILD, { rawState: 'working', prompt, updatedAt: started })],
+    { now: started, seedExistingDoneOnFirstRun: false }).store
+  const refresh = async () => {
+    store = reconcileSessions(store, await adapter.listSessions(), { now, seedExistingDoneOnFirstRun: false }).store
+    return store.records[CHILD]
+  }
+  const fixed = await refresh()
+  assert.equal(fixed.bucket, 'done')
+  assert.equal(fixed.pendingHumanTurn, false)
+
+  userInputs = [brief, `${brief}\nWhat does this brief mean?`]
+  now += 1000
+  assert.equal((await refresh()).bucket, 'review')
+  userInputs = [brief, brief]
+  now += 1000
+  assert.equal((await refresh()).bucket, 'review')
+  prompt = 'Can you walk me through the diff?'
+  userInputs = [brief, prompt]
+  now += 1000
+  assert.equal((await refresh()).bucket, 'review')
 })
 
-test('focus activates the workspace before an exact title query and never sends shortened queries', async () => {
-  const calls: string[][] = []
-  const title = 'A very long unambiguous chat title'
+test('the native picker opens the exact chat in its workspace even when workspace activation would do nothing', async () => {
+  const title = 'A chat about deployment'
+  const input = '8 combo box (expanded, settable) Jump to...'
+  let visible = false
+  const snapshot = (treeText: string) => ({ ok: true, result: { snapshot: { treeText, window: { id: 3 } } } })
   const adapter = createOrcaCliAdapter(async (args) => {
-    calls.push(args)
-    const key = args.slice(0, 2).join(' ')
-    if (key === 'worktree activate' || key === 'computer click') return { ok: true, result: {} }
-    if (key === 'computer get-app-state') return { ok: true, result: { snapshot: { treeText: `21 sortable ${title} Close tab ${title}` } } }
-    return baseline(args, [{ orcaSessionId: CHILD, kind: 'chat', title, worktreeId: 'dev-id' }])
+    if (args[0] !== 'computer') return baseline(args, [{ orcaSessionId: CHILD, kind: 'chat', title, worktreeId: 'dev-id' }])
+    if (args[1] === 'get-app-state') {
+      if (args.includes(`--query=${title}`)) return snapshot([
+        `8 combo box (expanded, settable) Jump to..., Value: ${title}`,
+        `11 text (selected) ${title} Active just now Host: Mac example Dev`,
+        `12 text ${title} Active just now Host: Mac example Other`
+      ].join('\n'))
+      return snapshot(args.includes('--window-id') ? input : '2 button Search worktrees and browser tabs')
+    }
+    if (args[1] === 'set-value' || args.includes('2')) return snapshot(input)
+    assert.ok(args.includes('11'))
+    visible = true
+    return snapshot(`21 sortable ${title} Close tab ${title}`)
   })
   await adapter.listSessions()
-  assert.equal((await adapter.focusChatSession!(session(CHILD, { title }))).ok, true)
-  const activated = calls.findIndex((args) => args[1] === 'activate')
-  const queried = calls.findIndex((args) => args[1] === 'get-app-state')
-  assert.ok(activated >= 0 && queried > activated)
-  assert.ok(calls[queried].includes(`--query=${title}`))
-  assert.equal(calls.filter((args) => args[1] === 'click').length, 1)
-  assert.equal(calls.some((args) => args.includes('--restore-window')), false)
+  const result = await adapter.focusChatSession(session(CHILD, { title }), {
+    async open() { throw new Error('Should not need a workspace-only request') },
+    async isFocused() { return visible }
+  })
+  assert.equal(result.ok, true)
+})
+
+test('Bot navigation needs the native focus receipt', async () => {
+  let focused = false
+  const adapter = createOrcaCliAdapter(async (args) => {
+    assert.ok(args.includes(`--chat=${CHILD}`))
+    assert.ok(args.includes('--bot=coordinator'))
+    return { ok: true, result: { focused } }
+  })
+  assert.equal((await adapter.focusBotChat('coordinator', CHILD)).ok, false)
+  focused = true
+  assert.equal((await adapter.focusBotChat('coordinator', CHILD)).ok, true)
+})
+
+test('same-title conversations only offer manual selection in the confirmed workspace', async () => {
+  const title = 'Repeated title'
+  const adapter = createOrcaCliAdapter(async (args) =>
+    baseline(args, [CHILD, OTHER].map((id) => ({ orcaSessionId: id, kind: 'chat', title, worktreeId: 'dev-id' })))
+  )
+  await adapter.listSessions()
+  const result = await adapter.focusChatSession(session(CHILD, { title }), {
+    async open() {},
+    async isFocused() { return true }
+  })
+  assert.equal(result.ok, false)
+  assert.match(result.error || '', /已切到工作区.*请手动打开/)
+})
+
+test('workspace activation receipt without a matching focused workspace does not open a card', async () => {
+  const adapter = createOrcaCliAdapter(async (args) => {
+    if (args[1] === 'activate') return { ok: true, result: { activated: true, hostWindow: 'requested' } }
+    if (args[0] === 'computer') return { ok: false, error: 'No visible Orca window' }
+    return baseline(args, [{ orcaSessionId: CHILD, kind: 'chat', title: 'Child', worktreeId: 'dev-id' }])
+  })
+  await adapter.listSessions()
+  const result = await adapter.focusChatSession!(session(CHILD, { title: 'Child' }), {
+    async open() {},
+    async isFocused() { return false }
+  })
+  assert.equal(result.ok, false)
+  assert.match(result.error || '', /未能切换/)
 })
 
 test('only an exact successful empty places response confirms a closed session', async () => {
@@ -234,16 +320,19 @@ test('opening a terminal switches only its connected pane and never activates th
     { ...hit, handle: 'term_sleeping', ptyId: null }
   ]
   const calls: string[][] = []
+  let navigated = false
   const adapter = createOrcaCliAdapter(async (args) => {
     calls.push(args)
     if (args[1] === 'list') return { ok: true, result: { terminals } }
-    if (args[1] === 'switch') return { ok: true, result: {} }
+    if (args[1] === 'switch') return { ok: true, result: { focus: { handle: hit.handle, tabId: hit.tabId, navigated } } }
     throw new Error(`Unexpected navigation: ${args.join(' ')}`)
   })
   const target = session(CHILD, { kind: 'terminal', paneKey: 'tab:leaf' })
   assert.equal((await adapter.focusSession(target)).ok, false)
-  assert.deepEqual(calls, [['terminal', 'list', '--json']])
+  assert.deepEqual(calls, [['terminal', 'list', '--worktree', 'id:dev-id', '--json']])
   terminals = [...terminals, hit]
+  assert.equal((await adapter.focusSession(target)).ok, false)
+  navigated = true
   assert.equal((await adapter.focusSession(target)).ok, true)
   assert.deepEqual(calls.at(-1), ['terminal', 'switch', '--terminal', hit.handle, '--json'])
 })
@@ -305,9 +394,12 @@ test('incomplete catalogs never claim an exact title is unique enough for an aut
     return baseline(args)
   })
   await adapter.listSessions()
-  const focused = await adapter.focusChatSession!(session(CHILD))
+  const focused = await adapter.focusChatSession(session(CHILD), {
+    async open() {},
+    async isFocused() { return true }
+  })
   assert.equal(focused.ok, false)
-  assert.match(focused.error || '', /列表不完整/)
+  assert.match(focused.error || '', /请手动打开/)
   assert.equal(calls.some((args) => args[0] === 'computer'), false)
 })
 

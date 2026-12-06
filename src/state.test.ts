@@ -7,9 +7,7 @@ import {
   findChatElementsInTree,
   formatSessionRef,
   parseDelegatedLaunchPrompt,
-  parseInterAgentPrompt,
-  shouldFallbackToNextClickCandidate,
-  shouldRetryClickWithRestoreWindow
+  parseInterAgentPrompt
 } from './orcaCli'
 import {
   buildCards,
@@ -1610,16 +1608,6 @@ describe('review state machine', () => {
       extractSessionIdFromPaneKey('structured-agent-session-80000001-1111-4111-8111-000000000002:old-conv-suffix'),
       '80000001-1111-4111-8111-000000000002'
     )
-    assert.equal(
-      shouldRetryClickWithRestoreWindow(
-        "this button's title ends in an ellipsis, so it most likely opens a dialog or sheet that brings the app to the front; nothing was sent. Ask the user before retrying with --restore-window."
-      ),
-      true
-    )
-    assert.equal(shouldRetryClickWithRestoreWindow('element not found'), false)
-    assert.equal(shouldFallbackToNextClickCandidate('element 441 has no clickable frame; no click was sent'), true)
-    assert.equal(shouldFallbackToNextClickCandidate('permission denied'), false)
-
     // Only the exact tab establishes a candidate; composite sidebar labels are not identities.
     const multiTree = [
       '441 outline row 工作中 多路并行构建与对照测试 - 正在运行',

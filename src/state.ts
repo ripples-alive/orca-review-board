@@ -226,15 +226,19 @@ function computeHumanTurnTracking(
   let pendingHumanTurn = Boolean(old?.pendingHumanTurn && humanPromptAt !== null)
   const manualReopenAt = old?.manualReopenAt ?? null
 
-  // A newly inferred parent, prompt pattern, or upgrade migration cannot erase an
-  // already observed direct human question. Explicit acceptance/reply ends that turn.
+  // Verified dispatch input corrects a stale human-turn inference from an older poll/version.
+  // Preserve manual acceptance overrides and replies submitted through this board.
+  if (s.dispatchTurnVerified === true && !promptChanged && !manualReopenAt && !old?.pendingReplyAt) {
+    humanPromptAt = null
+    pendingHumanTurn = false
+  }
 
   if (promptText && !isMailPrompt && !isWorkerPrompt && !isAgentDelegatedPrompt) {
     const repeatFastTurn =
       Boolean(old) &&
       old!.lastRawState === 'done' &&
       s.rawState === 'done' &&
-      s.updatedAt - (old?.lastUpdatedAt ?? 0) > TIMESTAMP_JITTER_MS &&
+      s.updatedAt - (old?.lastUpdatedAt ?? 0) > (s.dispatchTurnVerified === false ? 0 : TIMESTAMP_JITTER_MS) &&
       s.lastAssistantMessage.trim() !== ''
     if (s.rawState === 'working') {
       const started = s.stateStartedAt && s.stateStartedAt > 0 ? s.stateStartedAt : now
@@ -242,7 +246,7 @@ function computeHumanTurnTracking(
         humanPromptAt = started
       }
       pendingHumanTurn = true
-    } else if (promptChanged || repeatFastTurn) {
+    } else if (promptChanged || repeatFastTurn || (s.dispatchTurnVerified === false && !old)) {
       const turnTs = s.updatedAt > 0 ? s.updatedAt : now
       if (humanPromptAt === null || turnTs > humanPromptAt) {
         humanPromptAt = turnTs

@@ -65,6 +65,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let refreshInFlight = false
   let refreshPending = false
   let disposed = false
+  let openingCard = false
 
   // Serialize all read-modify-write mutations to storage.
   let queue: Promise<unknown> = Promise.resolve()
@@ -369,45 +370,39 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (botFocused.ok) {
         return { ok: true }
       }
-      orca.log(`focusBotChat fallback (${session.botName}/${session.id}): ${botFocused.error || 'failed'}`)
+      const message = botFocused.error || '无法打开 Bot 对话'
+      orca.log(`card.open ${id}: ${message}`)
+      return { ok: false, message }
     }
-    if (cli.focusChatSession) {
-      // The adapter owns the workspace-scoped safety checks; never retry an ambiguous title unscoped.
-      const focused = await cli.focusChatSession(session)
-      return focused.ok
-        ? { ok: true }
-        : { ok: false, message: focused.error || '无法确定目标对话，请在原工作区中手动选择' }
-    }
-    let openedWorkspace = false
+    if (openingCard) return { ok: false, message: '正在打开另一条对话，请稍后再试' }
+    openingCard = true
     try {
-      const listed = await orca.host.call('workspace.list')
-      const exact = listed.workspaces.find((w) => w.id === session.worktreeId || w.id === `folder:${session.worktreeId}`)
-      const candidates = listed.workspaces.filter(
-        (w) => w.name === session.workspace && Boolean(session.repo) && w.project === session.repo
-      )
-      const target = exact ?? (candidates.length === 1 ? candidates[0] : undefined)
-      if (target) {
-        await orca.host.call('workspace.open', { workspaceId: target.id })
-        openedWorkspace = true
-      }
-    } catch (err) {
-      orca.log(`workspace.open failed: ${(err as Error).message}`)
+      const { workspaces } = await orca.host.call('workspace.list')
+      const matches = workspaces.filter((workspace) => workspace.id === session.worktreeId ||
+        workspace.id === `folder:${session.worktreeId}` ||
+        (workspace.kind === 'worktree' && workspace.projectId &&
+          `${workspace.projectId}::${workspace.path}` === session.worktreeId))
+      const target = matches.length === 1 ? matches[0] : undefined
+      const focused = await cli.focusChatSession(session, {
+        async open() {
+          if (target) await orca.host.call('workspace.open', { workspaceId: target.id })
+        },
+        async isFocused() {
+          const context = await orca.host.call('workspace.readContext')
+          return Boolean(context?.workspaceId &&
+            (context.workspaceId === target?.id || context.workspaceId === session.worktreeId))
+        }
+      })
+      if (focused.ok) return { ok: true }
+      const message = focused.error || '无法确定目标对话，请在原工作区中手动选择'
+      orca.log(`card.open ${id}: ${message}`)
+      return { ok: false, message }
+    } catch (error) {
+      orca.log(`card.open ${id}: ${String(error)}`)
+      return { ok: false, message: 'Orca 未能打开目标对话，请在原工作区中手动打开' }
+    } finally {
+      openingCard = false
     }
-
-    // Only use the conservative exact-title fallback after confirming the workspace.
-    if (openedWorkspace) {
-      const tabFocus = await cli.focusNativeChatTab(session.title, { initialDelayMs: 180, session })
-      if (tabFocus.ok) return { ok: true }
-      orca.log(`focusNativeChatTab fallback (${session.title}): ${tabFocus.error || 'not found'}`)
-    }
-
-    if (openedWorkspace) {
-      return {
-        ok: true,
-        message: `已切到工作区「${session.workspace}」，点击「${session.title}」即可继续`
-      }
-    }
-    return cli.focusSession(session)
   })
 
   orca.panels.handle('card.reply', ({ id, text }): Promise<ActionResult> =>

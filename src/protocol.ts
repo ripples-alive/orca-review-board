@@ -33,8 +33,10 @@ export interface LiveSession {
   promptMailFromSessionId?: string
   /** Supervising Run id parsed from `From: RUN:RUN_... (run:run_...)` mail envelope (only sent to workers). */
   promptMailFromRunId?: string
-  /** True when `prompt` starts with Orca's official supervised worker preamble (`Your task ID is: task_...`). */
+  /** True when current dispatch input was corroborated with host records. */
   isDispatchedWorkerPrompt?: boolean
+  /** Whether the latest transcript input matches the host's assigned dispatch brief. */
+  dispatchTurnVerified?: boolean
   /** True when this session is registered as a supervised worker in `orca orchestration worker-list`. */
   isSupervisedWorker?: boolean
   /** Independent runtime evidence for delegation; prompt text alone is not evidence. */
