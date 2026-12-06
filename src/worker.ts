@@ -22,6 +22,7 @@ import {
   parseHiddenWorkspaces,
   reconcileSessions,
   reopenCardToReview,
+  shouldRetainMissingReview,
   type PersistedReviewStore
 } from './state'
 
@@ -200,10 +201,25 @@ export default function activate(orca: OrcaWorkerApi): void {
       return snapshot
     }
 
+    const sessionListComplete = cli.hasCompleteSessionList()
+    const closedSessionIds = new Set<string>()
+    if (sessionListComplete) {
+      const present = new Set(liveSessions.map((session) => session.id))
+      const missing = Object.values(prevStore.records).filter((record) =>
+        !present.has(record.id) && shouldRetainMissingReview(record)
+      )
+      for (let offset = 0; offset < missing.length; offset += 8) {
+        await Promise.all(missing.slice(offset, offset + 8).map(async ({ id }) => {
+          if (await cli.getSessionLocation(id) === 'closed') closedSessionIds.add(id)
+        }))
+      }
+    }
     const now = Date.now()
     const { store: nextStore, newlyInReview } = reconcileSessions(prevStore, liveSessions, {
       now,
-      seedExistingDoneOnFirstRun: fullSettings.seedExistingDoneOnFirstRun
+      seedExistingDoneOnFirstRun: fullSettings.seedExistingDoneOnFirstRun,
+      sessionListComplete,
+      closedSessionIds
     })
     await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
     refreshedAt = now
@@ -339,6 +355,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (refreshedAt === 0) await serial(() => refreshInternal(false))
     const session = liveSessions.find((s) => s.id === id)
     if (!session) return { ok: false, message: '该对话已关闭或不存在' }
+    const location = await cli.getSessionLocation(id)
+    if (location === 'closed') {
+      const snapshot = await serial(() => refreshInternal(false))
+      return { ok: false, message: '该对话标签已关闭', snapshot }
+    }
+    if (location !== 'located') return { ok: false, message: '暂时无法确认对话位置，请刷新后再试' }
+    if (session.kind === 'terminal') return cli.focusSession(session)
+
     // Never auto-complete on open: card stays in Review until user replies or confirms done.
     if (session.botName) {
       const botFocused = await cli.focusBotChat(session.botName, session.id)
@@ -347,11 +371,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       orca.log(`focusBotChat fallback (${session.botName}/${session.id}): ${botFocused.error || 'failed'}`)
     }
-    if (session.kind === 'terminal') {
-      const focused = await cli.focusSession(session)
-      if (focused.ok) return focused
-    }
-    if (session.kind === 'chat' && cli.focusChatSession) {
+    if (cli.focusChatSession) {
       // The adapter owns the workspace-scoped safety checks; never retry an ambiguous title unscoped.
       const focused = await cli.focusChatSession(session)
       return focused.ok
@@ -375,7 +395,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     // Only use the conservative exact-title fallback after confirming the workspace.
-    if (session.kind === 'chat' && openedWorkspace) {
+    if (openedWorkspace) {
       const tabFocus = await cli.focusNativeChatTab(session.title, { initialDelayMs: 180, session })
       if (tabFocus.ok) return { ok: true }
       orca.log(`focusNativeChatTab fallback (${session.title}): ${tabFocus.error || 'not found'}`)

@@ -204,6 +204,50 @@ test('focus activates the workspace before an exact title query and never sends 
   assert.equal(calls.some((args) => args.includes('--restore-window')), false)
 })
 
+test('only an exact successful empty places response confirms a closed session', async () => {
+  const adapter = createOrcaCliAdapter(async (args) => {
+    assert.deepEqual(args.slice(0, 3), ['agent', 'show', '--id'])
+    switch (args[3]) {
+      case `orca_session_id:${ROOT}`:
+        return { ok: true, result: { orcaSessionId: ROOT, kind: 'chat', places: [] } }
+      case `orca_session_id:${CHILD}`:
+        return { ok: true, result: { orcaSessionId: CHILD, places: [{ paneKey: 'pane', worktreeId: 'bg' }] } }
+      case `orca_session_id:${OTHER}`:
+        return { ok: true, result: { orcaSessionId: ROOT, places: [] } }
+      case 'orca_session_id:malformed':
+        return { ok: true, result: { orcaSessionId: 'malformed', places: [null] } }
+      default:
+        return { ok: false, error: 'host unreachable' }
+    }
+  })
+  assert.equal(await adapter.getSessionLocation(ROOT), 'closed')
+  assert.equal(await adapter.getSessionLocation(CHILD), 'located')
+  assert.equal(await adapter.getSessionLocation(OTHER), 'unknown')
+  assert.equal(await adapter.getSessionLocation('malformed'), 'unknown')
+  assert.equal(await adapter.getSessionLocation('unreachable'), 'unknown')
+})
+
+test('opening a terminal switches only its connected pane and never activates the workspace as a fallback', async () => {
+  const hit = { handle: 'term_target', tabId: 'tab', leafId: 'leaf', worktreeId: 'dev-id', connected: true, ptyId: 'pty' }
+  let terminals = [
+    { ...hit, handle: 'term_elsewhere', worktreeId: 'other-wt' },
+    { ...hit, handle: 'term_sleeping', ptyId: null }
+  ]
+  const calls: string[][] = []
+  const adapter = createOrcaCliAdapter(async (args) => {
+    calls.push(args)
+    if (args[1] === 'list') return { ok: true, result: { terminals } }
+    if (args[1] === 'switch') return { ok: true, result: {} }
+    throw new Error(`Unexpected navigation: ${args.join(' ')}`)
+  })
+  const target = session(CHILD, { kind: 'terminal', paneKey: 'tab:leaf' })
+  assert.equal((await adapter.focusSession(target)).ok, false)
+  assert.deepEqual(calls, [['terminal', 'list', '--json']])
+  terminals = [...terminals, hit]
+  assert.equal((await adapter.focusSession(target)).ok, true)
+  assert.deepEqual(calls.at(-1), ['terminal', 'switch', '--terminal', hit.handle, '--json'])
+})
+
 test('worker and run listing follows the distinct official cursor shapes', async () => {
   const calls: string[][] = []
   const adapter = createOrcaCliAdapter(async (args) => {
@@ -230,6 +274,7 @@ test('truncation, unavailable metadata, and inbox saturation remain visible as w
     return baseline(args)
   })
   assert.equal((await adapter.listSessions()).length, 1)
+  assert.equal(adapter.hasCompleteSessionList(), false)
   const warningText = adapter.getWarnings!().join('\n')
   assert.match(warningText, /会话列表已截断/)
   assert.match(warningText, /部分主机/)

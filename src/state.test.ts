@@ -1654,7 +1654,7 @@ describe('durable unresolved review queue', () => {
       prompt: 'PRIVATE_PROMPT_DO_NOT_PERSIST',
       lastAssistantMessage: 'PRIVATE_REPLY_DO_NOT_PERSIST'
     })
-    const working = session({ id: 'missing-working', rawState: 'working', title: '仍未结束的工作' })
+    const working = session({ id: 'missing-working', rawState: 'working', title: '仍未结束的工作', prompt: '请完成这项工作' })
     const accepted = session({ id: 'accepted', title: '已确认的工作' })
     const initial = reconcileSessions(emptyStore(), [review, working, accepted], {
       now: 1000,
@@ -1690,6 +1690,55 @@ describe('durable unresolved review queue', () => {
     assert.equal(cards[0].unavailable, true)
     assert.ok(cards[0].title.includes(s.id))
     assert.equal(cards[0].workspace, '未知工作区')
+  })
+
+  test('a worker reclaimed before a done poll is archived, including legacy review ghosts', () => {
+    const worker = session({ id: 'worker', rawState: 'working', isSupervisedWorker: true })
+    const background = session({ id: 'background', rawState: 'working' })
+    const legacy = session({ id: 'legacy-worker' })
+    const settings = { now: 1000, seedExistingDoneOnFirstRun: false }
+    const { store } = reconcileSessions(emptyStore(), [worker, background, legacy], settings)
+    assert.equal(store.records[worker.id].agentReviewed, true)
+    const previousLegacy = store.records[legacy.id]
+    delete previousLegacy.snapshot
+    previousLegacy.waitingForChildren = true
+
+    const result = reconcileSessions(store, [], { ...settings, now: 2000 })
+    assert.deepEqual(result.newlyInReview, [])
+    assert.equal(result.store.records[worker.id].bucket, 'done')
+    assert.equal(result.store.records[background.id].bucket, 'done')
+    assert.equal(result.store.records[legacy.id].bucket, 'done')
+    assert.deepEqual(buildCards(result.store, [], []).cards, [])
+  })
+
+  test('keeps verified ownership through a polling gap, then clears it for a direct human turn', () => {
+    const worker = session({ rawState: 'waiting', hasLiveParent: true })
+    const settings = { now: 1000, seedExistingDoneOnFirstRun: false }
+    const outstanding = reconcileSessions(emptyStore(), [worker], settings)
+    assert.equal(outstanding.store.records[worker.id].bucket, 'review')
+    assert.equal(reconcileSessions(outstanding.store, [], settings).store.records[worker.id].bucket, 'done')
+
+    const running = reconcileSessions(emptyStore(), [{ ...worker, rawState: 'working' }], settings)
+    const gap = reconcileSessions(running.store, [{ ...worker, rawState: 'working', hasLiveParent: false }], settings)
+    assert.equal(gap.store.records[worker.id].agentReviewed, true)
+    const human = markCardWorking(gap.store, worker, 2000)
+    const missing = reconcileSessions(human, [], { ...settings, now: 3000 })
+    assert.equal(buildCards(missing.store, [], []).cards[0]?.unavailable, true)
+  })
+
+  test('archives only confirmed closures and leaves matched sessions in background workspaces', () => {
+    const review = session({ id: 'close-review' })
+    const working = session({ id: 'close-working', rawState: 'working', prompt: '请做这项任务' })
+    const background = session({ id: 'other-workspace', worktreeId: 'wt-2', rawState: 'working' })
+    const settings = { now: 1000, seedExistingDoneOnFirstRun: false }
+    const { store } = reconcileSessions(emptyStore(), [review, working, background], settings)
+    const next = reconcileSessions(store, [background], {
+      ...settings, now: 2000, closedSessionIds: new Set([review.id, working.id])
+    })
+    assert.equal(next.store.records[review.id].bucket, 'done')
+    assert.equal(next.store.records[working.id].bucket, 'done')
+    assert.deepEqual(buildCards(next.store, [background], []).cards.map((card) => [card.id, card.bucket]),
+      [[background.id, 'working']])
   })
 
   test('a missing card is explicitly archivable, while reappearing blocked work still requires a decision', () => {

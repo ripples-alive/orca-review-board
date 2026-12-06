@@ -32,6 +32,8 @@ export interface StoredSessionRecord {
   lastPromptHash?: string | null
   lastHumanPromptAt?: number | null
   pendingHumanTurn?: boolean
+  /** Last verified upstream review ownership. */
+  agentReviewed?: boolean
   /** Cached prompt hash; it never establishes delegation without current verified runtime evidence. */
   agentDelegatedPromptHash?: string | null
   manualReopenAt?: number | null
@@ -166,6 +168,8 @@ function hasNewerReply(
 export interface ReconcileOptions {
   now: number
   seedExistingDoneOnFirstRun: boolean
+  closedSessionIds?: ReadonlySet<string>
+  sessionListComplete?: boolean
 }
 
 export interface ReconcileResult {
@@ -336,6 +340,29 @@ export function isAgentReviewedTurn(
   return false
 }
 
+export function shouldRetainMissingReview(record: StoredSessionRecord): boolean {
+  if (record.bucket === 'done' || record.agentReviewed) return false
+  const legacyWorker = record.pendingHumanTurn === false && !record.snapshot && record.waitingForChildren
+  return record.pendingHumanTurn === true || (record.bucket === 'review' && !legacyWorker)
+}
+
+function archiveStoredRecord(record: StoredSessionRecord, now: number): StoredSessionRecord {
+  return {
+    ...record,
+    bucket: 'done',
+    reviewSinceAt: null,
+    completedAt: now,
+    completedTurnAt: record.lastUpdatedAt,
+    completedReplyHash: record.lastReplyHash,
+    ...clearPendingFields(),
+    pendingHumanTurn: false,
+    agentDelegatedPromptHash: null,
+    manualReopenAt: null,
+    needsSummary: false,
+    lastSeenAt: now
+  }
+}
+
 /**
  * Reconciles live Orca sessions with persisted review decisions.
  *
@@ -348,7 +375,7 @@ export function isAgentReviewedTurn(
  * 3. `blocked` / `waiting` ALWAYS enters `review` (needs human decision immediately).
  * 4. Dispatched workers and agent/Bot-delegated turns report back to their Bot or upstream coordinator
  *    rather than cluttering the user's `review` queue; direct human turns on the same session still enter `review`.
- * 5. `done` human-owned sessions and top-level Bots stay in `review` until the user explicitly clicks「确认完成」.
+ * 5. Finished human-owned turns stay in `review` until accepted, replied to, or confirmed closed.
  * 6. Viewing/focusing a session NEVER clears `review`.
  */
 export function reconcileSessions(
@@ -369,7 +396,12 @@ export function reconcileSessions(
     const activeChildren = s.activeChildCount ?? 0
     const { promptHash, humanPromptAt, pendingHumanTurn, agentDelegatedPromptHash, manualReopenAt, promptChanged } =
       computeHumanTurnTracking(s, old, options.now)
+    const agentReviewed = isAgentReviewedTurn(s, humanPromptAt, pendingHumanTurn, manualReopenAt, Boolean(agentDelegatedPromptHash))
+    const stillRunning = s.rawState === 'working' || activeChildren > 0
     const promptMeta = {
+      agentReviewed: agentReviewed || Boolean(
+        old?.agentReviewed && old.bucket === 'working' && stillRunning && !pendingHumanTurn && !promptChanged
+      ),
       lastPromptHash: promptHash,
       lastHumanPromptAt: humanPromptAt,
       pendingHumanTurn,
@@ -406,7 +438,7 @@ export function reconcileSessions(
     }
 
     // Rule B: Actively running OR still waiting on live child workers/subagents/delegated peers -> ALWAYS `working`!
-    if (s.rawState === 'working' || activeChildren > 0) {
+    if (stillRunning) {
       const waitingOnly = s.rawState !== 'working' && activeChildren > 0
       record = {
         id: s.id,
@@ -435,7 +467,7 @@ export function reconcileSessions(
     // From here on: s.rawState === 'done' AND activeChildren === 0.
 
     // Rule C: Subordinate worker or Bot/upstream-delegated reply turn -> reviewed by its Bot/coordinator, not user queue.
-    if (isAgentReviewedTurn(s, humanPromptAt, pendingHumanTurn, manualReopenAt, Boolean(agentDelegatedPromptHash))) {
+    if (agentReviewed) {
       record = {
         id: s.id,
         bucket: 'done',
@@ -649,16 +681,18 @@ export function reconcileSessions(
 
   for (const [id, rec] of Object.entries(prev.records)) {
     if (liveIds.has(id)) continue
-    if (rec.bucket !== 'done') {
-      // An absent session is not proof of completion. Keep unresolved work visible,
-      // including legacy records without identity snapshots, until explicitly handled.
+    if (options.sessionListComplete === false) {
+      nextRecords[id] = rec
+    } else if (rec.bucket === 'done') {
+      if (options.now - rec.lastSeenAt <= PRUNE_AFTER_MS) nextRecords[id] = rec
+    } else if (options.closedSessionIds?.has(id) || !shouldRetainMissingReview(rec)) {
+      nextRecords[id] = archiveStoredRecord(rec, options.now)
+    } else {
       nextRecords[id] = {
         ...rec,
         bucket: 'review',
         reviewSinceAt: rec.reviewSinceAt ?? options.now
       }
-    } else if (options.now - rec.lastSeenAt <= PRUNE_AFTER_MS) {
-      nextRecords[id] = rec
     }
   }
 
@@ -723,20 +757,7 @@ export function markRetainedCardDone(
     ...prev,
     records: {
       ...prev.records,
-      [id]: {
-        ...old,
-        bucket: 'done',
-        reviewSinceAt: null,
-        completedAt: now,
-        completedTurnAt: old.lastUpdatedAt,
-        completedReplyHash: old.lastReplyHash,
-        ...clearPendingFields(),
-        pendingHumanTurn: false,
-        agentDelegatedPromptHash: null,
-        manualReopenAt: null,
-        needsSummary: false,
-        lastSeenAt: now
-      }
+      [id]: archiveStoredRecord(old, now)
     }
   }
 }
@@ -763,6 +784,7 @@ export function reopenCardToReview(
     lastPromptHash: session.prompt?.trim() ? hashText(session.prompt) : (existing?.lastPromptHash ?? null),
     lastHumanPromptAt: now,
     pendingHumanTurn: true,
+    agentReviewed: false,
     manualReopenAt: now,
     snapshot: sessionSnapshot(session),
     needsSummary: Boolean(existing?.needsSummary),
@@ -810,6 +832,7 @@ export function markCardWorking(
     lastPromptHash: originalSession.prompt?.trim() ? hashText(originalSession.prompt) : (existing?.lastPromptHash ?? null),
     lastHumanPromptAt: now,
     pendingHumanTurn: true,
+    agentReviewed: false,
     agentDelegatedPromptHash: null,
     manualReopenAt: null,
     snapshot: sessionSnapshot(originalSession),
@@ -874,7 +897,7 @@ export function buildCards(
   }
 
   for (const rec of Object.values(store.records)) {
-    if (liveIds.has(rec.id) || rec.bucket === 'done') continue
+    if (liveIds.has(rec.id) || !shouldRetainMissingReview(rec)) continue
     const last = rec.snapshot
     const workspace = last?.workspace || '未知工作区'
     if (isWorkspaceHidden(workspace, hiddenWorkspaces)) continue

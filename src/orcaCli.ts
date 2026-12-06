@@ -11,8 +11,12 @@ export interface FocusNativeChatOptions {
   session?: LiveSession
 }
 
+export type SessionLocation = 'located' | 'closed' | 'unknown'
+
 export interface OrcaCliAdapter {
   listSessions(): Promise<LiveSession[]>
+  hasCompleteSessionList(): boolean
+  getSessionLocation(sessionId: string): Promise<SessionLocation>
   getWarnings?(): string[]
   focusChatSession?(session: LiveSession): Promise<{ ok: boolean; error?: string }>
   focusSession(session: LiveSession): Promise<{ ok: boolean; message?: string }>
@@ -199,6 +203,9 @@ type RawTerminalRow = {
   handle?: string
   tabId?: string
   leafId?: string
+  worktreeId?: string
+  connected?: boolean
+  ptyId?: string | null
 }
 
 type RawPsChild = {
@@ -1223,6 +1230,24 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
 
   return {
     getWarnings(): string[] { return [...warnings] },
+    hasCompleteSessionList(): boolean { return catalogComplete },
+
+    async getSessionLocation(sessionId: string): Promise<SessionLocation> {
+      const res = await run(['agent', 'show', '--id', formatSessionRef(sessionId), '--json'], 3000)
+      const result = res.result
+      if (!res.ok || !result || typeof result !== 'object') return 'unknown'
+      if (!('orcaSessionId' in result) || typeof result.orcaSessionId !== 'string' ||
+          bareSessionId(result.orcaSessionId) !== bareSessionId(sessionId) ||
+          !('places' in result) || !Array.isArray(result.places)) return 'unknown'
+
+      // The host still knows the session, but its exact ID no longer has an attached place.
+      if (result.places.length === 0) return 'closed'
+      const hasPane = result.places.some((place: unknown) =>
+        place && typeof place === 'object' && 'paneKey' in place &&
+        typeof place.paneKey === 'string' && place.paneKey.length > 0
+      )
+      return hasPane ? 'located' : 'unknown'
+    },
 
     async focusChatSession(session: LiveSession): Promise<{ ok: boolean; error?: string }> {
       if (session.kind !== 'chat') return { ok: false, error: '该会话不是原生聊天' }
@@ -1387,35 +1412,15 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
         const focused = await this.focusChatSession!(session)
         return { ok: focused.ok, ...(focused.error ? { message: focused.error } : {}) }
       }
-      if (session.botName) {
-        const res = await this.focusBotChat(session.botName, session.id)
-        if (res.ok) return { ok: true }
-      }
-      if (session.kind === 'terminal' && session.paneKey) {
-        const list = await run(['terminal', 'list', '--json'])
-        if (list.ok) {
-          const terms = ((list.result as { terminals?: RawTerminalRow[] } | null)?.terminals ?? []) as RawTerminalRow[]
-          const hit = terms.find((t) => t.tabId && t.leafId && `${t.tabId}:${t.leafId}` === session.paneKey && t.handle)
-          if (hit?.handle) {
-            const sw = await run(['terminal', 'switch', '--terminal', hit.handle, '--json'])
-            if (sw.ok) return { ok: true }
-          }
-        }
-      }
-      if (!session.worktreeId) {
-        return { ok: false, message: `请在左侧栏点击工作区「${session.workspace}」中的「${session.title}」` }
-      }
-      const wtSelector = /^(?:folder:|id:|identity:|name:|path:)/.test(session.worktreeId)
-        ? session.worktreeId
-        : `id:${session.worktreeId}`
-      const act = await run(['worktree', 'activate', '--worktree', wtSelector, '--json'])
-      if (!act.ok) {
-        return {
-          ok: false,
-          message: `未能自动切到该标签，请在左侧栏打开「${session.workspace}」中的「${session.title}」`
-        }
-      }
-      return { ok: true, message: `已打开工作区「${session.workspace}」，点击「${session.title}」即可` }
+      const list = await run(['terminal', 'list', '--json'])
+      const terminals = (list.result as { terminals?: RawTerminalRow[] } | undefined)?.terminals
+      const terminal = list.ok && Array.isArray(terminals) ? terminals.find((row) =>
+        row.connected === true && row.ptyId && row.worktreeId === session.worktreeId &&
+        row.tabId && row.leafId && `${row.tabId}:${row.leafId}` === session.paneKey
+      ) : undefined
+      if (!terminal?.handle) return { ok: false, message: '找不到仍连接的终端标签，请在原工作区确认' }
+      const focused = await run(['terminal', 'switch', '--terminal', terminal.handle, '--json'])
+      return focused.ok ? { ok: true } : { ok: false, message: focused.error || '无法切换到原终端标签' }
     },
 
     async sendReply(session: LiveSession, text: string): Promise<{ ok: boolean; message?: string }> {

@@ -114,7 +114,8 @@ export default defineCheck({
               completedAt: now - 60 * 60 * 1000
             }
           ],
-          counts: { review: 2, working: 1, done: 1 }
+          counts: { review: 2, working: 1, done: 1 },
+          warnings: ['编排消息已达到 1000 条读取上限；较旧关系可能缺失']
         })
     }
   },

@@ -2,7 +2,7 @@
 
 在 Orca 的右侧栏和状态栏中维护一个持久化的「待我审查」队列，区分 Agent 已回复、你已读过，以及你已经验收。
 
-本仓库基于 [ahang008/orca-review-board](https://github.com/ahang008/orca-review-board)，保留原作者的 MIT 许可。当前维护版本为 **0.1.1**，主要修复会话误归档、待审记录丢失和相似标题跳转问题。
+本仓库基于 [ahang008/orca-review-board](https://github.com/ahang008/orca-review-board)，保留原作者的 MIT 许可。当前维护版本为 **0.1.2**，自动归档已关闭标签和被回收的后台子任务，并将同步提示收起到顶栏。
 
 ## 实际工作方式
 
@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 进行中 | Agent 正在运行，或已知子任务还在运行 | 回复完成后进入待审 |
 | 待我审查 | 需要你验收，或处于 blocked / waiting | 回复后继续运行，或手动确认完成 |
-| 已完成 | 你确认完成，或有编排证据表明由上游负责该轮回复 | 新回复或手动移回待审 |
+| 已完成 | 你确认完成、关闭会话标签，或由上游审查并回收子任务 | 新回复或手动移回待审 |
 
 打开原会话不会清除待审状态。「确认完成」只修改看板记录，不结束 Agent 进程、不合并代码，也不验证任务质量。
 
@@ -24,7 +24,7 @@ Orca 当前接口并不总能提供每轮提问的可靠来源。父子关系和
 
 ### 待审记录保留
 
-暂时不再出现在 Orca 会话列表中的未验收会话，会保留为 **「会话暂不可用」** 卡片，显示最后已知的标题、工作区和时间。恢复会话后继续正常跟踪，也可以手动「归档记录」。未处理的记录不会因七天未见而自动删除；七天清理只用于已经完成、且不再出现的记录。
+Orca 确认已关闭的标签和被回收的后台子任务会自动归档。切换当前工作区时，其他工作区内仍开着的会话继续显示。暂时失联且无法确认关闭的待审会话，会保留为 **「会话暂不可用」** 卡片，显示最后已知的标题、工作区和时间。恢复会话后继续正常跟踪，也可以手动「归档记录」。未处理的记录不会因七天未见而自动删除。七天清理只用于已经完成、且不再出现的记录。Orca 若仍报告会话有位置，单纯隐藏窗口或休眠可能继续保留卡片。
 
 首次启用默认把已有的静默会话归入已完成，避免把历史对话全部列入待审。需要补验收历史对话时，应在首次刷新前关闭该选项。这个设置只作用于首次建立看板，之后新发现的会话不会再因为超过十分钟而自动归档。
 
@@ -87,7 +87,7 @@ orca plugin update ripples-alive.review-board
 
 状态和工作区事件经过 400ms 防抖后刷新。后台轮询作为兜底：有任务运行时默认间隔 30 秒，可设为 15–300 秒；空闲时至少间隔 120 秒。每轮结束后才安排下一轮，避免慢调用叠加轮询。
 
-编排接口的分页和完整性由适配器检查。接口读取失败或可能截断时，看板显示警告。归属判断仍可能缺少完整历史，因此它是辅助验收入口，不应代替项目的正式任务记录。
+编排接口的分页和完整性由适配器检查。编排信息不完整时，可通过顶栏警告图标展开详情。会话同步失败仍在面板中直接显示。归属判断仍可能缺少完整历史，因此它是辅助验收入口，不应代替项目的正式任务记录。
 
 ## 设置
 
@@ -129,7 +129,7 @@ orca plugin check . --json
 
 ## English
 
-Review Board adds a persistent **Needs Review** queue to Orca. Reading a conversation does not accept it; explicit completion does. This fork keeps unresolved missing conversations visible, requires runtime evidence for delegated ownership, avoids ambiguous title-based navigation, and labels a missing final summary instead of presenting it as confirmed completion.
+Review Board adds a persistent **Needs Review** queue to Orca. Reading a conversation does not accept it; explicit completion does. This fork archives confirmed closed tabs, retains unresolved conversations when closure cannot be verified, requires runtime evidence for delegated ownership, avoids ambiguous title-based navigation, and labels a missing final summary instead of presenting it as confirmed completion.
 
 Install `ripples-alive/orca-review-board` with Orca 1.4.248+. This is a **full-access trusted-worker**, not an OS-sandboxed plugin. Its own notifications are optional and do not suppress Orca's native notifications. Workspace hiding is a display filter, not a data-access restriction. See the privacy and testing sections above for the exact scope.
 

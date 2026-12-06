@@ -36,6 +36,7 @@ const loading = atom<boolean>(true)
 const workspaceFilter = atom<string>('workspaceFilter', ALL_WORKSPACES, { persist: 'plugin' })
 const lastSettingsScope = atom<WorkspaceScopeSetting | null>('lastSettingsScope', null, { persist: 'plugin' })
 const notice = atom<{ tone: 'success' | 'warning' | 'danger' | 'neutral'; text: string } | null>(null)
+const warningsExpanded = atom<boolean>(false)
 const replyingId = atom<string | null>(null)
 const replyDraft = atom<string>('')
 const busyIds = atom<Record<string, boolean>>({})
@@ -156,6 +157,7 @@ async function handleOpen(id: string): Promise<void> {
   setBusy(id, true)
   try {
     const res = await plugin.request('card.open', { id })
+    if (res.snapshot) applySnapshot(res.snapshot)
     if (res.message) {
       set(notice, { tone: res.ok ? 'neutral' : 'warning', text: res.message })
     } else if (res.ok) {
@@ -416,6 +418,7 @@ export default function Panel() {
   const isLoading = read(loading)
   const selectedWs = read(workspaceFilter)
   const msg = read(notice)
+  const showWarnings = read(warningsExpanded)
 
   if (isLoading && !snap) {
     return (
@@ -484,14 +487,26 @@ export default function Panel() {
           <Badge tone={reviewCards.length > 0 ? 'warning' : 'success'}>待审 {reviewCards.length}</Badge>
           {workingCards.length > 0 ? <Badge tone="accent">进行中 {workingCards.length}</Badge> : null}
         </Row>
-        <IconButton
-          icon="refresh"
-          label="刷新看板"
-          tooltip="立即重新同步对话状态"
-          size="xs"
-          variant="ghost"
-          onPress={() => fetchBoard(true)}
-        />
+        <Row gap="xs" align="center">
+          {data.warnings?.length ? (
+            <IconButton
+              icon={showWarnings ? 'collapse' : 'warning'}
+              label={showWarnings ? '收起同步提示' : '查看同步提示'}
+              tooltip={showWarnings ? '收起同步提示' : '部分同步信息不完整'}
+              size="xs"
+              variant="ghost"
+              onPress={() => set(warningsExpanded, !showWarnings)}
+            />
+          ) : null}
+          <IconButton
+            icon="refresh"
+            label="刷新看板"
+            tooltip="立即重新同步对话状态"
+            size="xs"
+            variant="ghost"
+            onPress={() => fetchBoard(true)}
+          />
+        </Row>
       </Row>
 
       <Select
@@ -511,8 +526,8 @@ export default function Panel() {
         </Callout>
       ) : null}
 
-      {data.warnings && data.warnings.length > 0 ? (
-        <Callout tone="warning" title="部分编排信息不可用" icon="warning">
+      {showWarnings && data.warnings?.length ? (
+        <Callout tone="warning" title="部分同步信息不完整" icon="warning">
           <Text size="xs">{data.warnings.join('；')}</Text>
         </Callout>
       ) : null}

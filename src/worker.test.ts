@@ -25,6 +25,10 @@ function makeMockCli(sessionsRef: { list: LiveSession[] }): OrcaCliAdapter & {
     focusedBots,
     focusedTabs,
     focusedTabOptions,
+    hasCompleteSessionList: () => true,
+    async getSessionLocation(id) {
+      return sessionsRef.list.some((s) => s.id === id) ? 'located' : 'unknown'
+    },
     async listSessions() {
       return [...sessionsRef.list]
     },
@@ -256,6 +260,55 @@ test('missing unresolved conversations remain visible and can be explicitly arch
     const refreshed = await worker.request('board.get', { refresh: true })
     assert.equal(refreshed.counts.review, 0)
     assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('closed working and review cards disappear without reopening their workspace', async () => {
+  const working = sessionForRegression({ id: 'closed-chat', prompt: '请处理这个任务' })
+  const review = sessionForRegression({ id: 'closed-terminal', kind: 'terminal', rawState: 'blocked' })
+  const other = sessionForRegression({ id: 'background', worktreeId: 'other-wt' })
+  const sessionsRef = { list: [working, review, other] }
+  const cli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests(cli)
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+  try {
+    const started = await worker.request('board.get', { refresh: true })
+    assert.equal(started.counts.working, 2)
+    assert.equal(started.counts.review, 1)
+    sessionsRef.list = [other]
+    cli.getSessionLocation = async (id) => id === other.id ? 'located' : 'closed'
+
+    // This click happens before the next background refresh.
+    const opened = await worker.request('card.open', { id: working.id })
+    assert.equal(opened.ok, false)
+    assert.deepEqual(opened.snapshot?.cards.map(({ id, bucket }) => [id, bucket]), [[other.id, 'working']])
+    assert.equal(worker.host.callsOf('workspace.open').length, 0)
+    assert.equal(cli.focused.length + cli.focusedTabs.length + cli.focusedBots.length, 0)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a truncated catalog cannot archive a missing working session', async () => {
+  const waiting = sessionForRegression({ id: 'background', prompt: '请处理这个任务' })
+  const sessionsRef = { list: [waiting] }
+  const cli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests(cli)
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+  try {
+    await worker.request('board.get', { refresh: true })
+    sessionsRef.list = []
+    cli.hasCompleteSessionList = () => false
+    cli.getSessionLocation = async () => { throw new Error('should not claim closure from partial inventory') }
+    const partial = await worker.request('board.get', { refresh: true })
+    assert.equal(partial.cards[0]?.unavailable, true)
+
+    cli.hasCompleteSessionList = () => true
+    sessionsRef.list = [waiting]
+    const recovered = await worker.request('board.get', { refresh: true })
+    assert.deepEqual(recovered.cards.map(({ id, bucket }) => [id, bucket]), [[waiting.id, 'working']])
   } finally {
     await worker.deactivate()
   }
