@@ -23,6 +23,18 @@ jobs:
             BASE=$(git hash-object -t tree /dev/null)
           fi
           git diff --check "$BASE" HEAD
+      - name: Check project skill lock
+        shell: bash
+        env:
+          DISABLE_TELEMETRY: '1'
+        run: |
+          jq -e '.skills | (type == "object" and all(.[];
+            (.source | type == "string") and (.sourceType | type == "string") and
+            (.computedHash // "" | test("^[0-9a-f]{64}$"))))
+            or error("skills-lock.json needs a source, source type and content hash for each skill")' skills-lock.json
+          npx --yes skills@1.10.1 list --json | jq -e '
+            map(select(.status != "tracked") | "\(.name): \(.status)")
+            | if length == 0 then true else error("Project skill lock mismatch: " + join(", ")) end'
       - run: npm test
       - name: Type-check against the pinned Orca SDK
         run: |
