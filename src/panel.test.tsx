@@ -5,6 +5,23 @@ import * as panelModule from './panel'
 let panel: TestPanel | undefined
 afterEach(() => panel?.unmount())
 
+test('a bounded board push retrieves the whole snapshot before updating cards', async () => {
+  const initial = { ...sampleSnapshot(), revision: 1 }
+  const next = { ...sampleSnapshot(), revision: 2 }
+  next.cards[0].title = '分片中的待审会话'
+  const serialized = JSON.stringify(next)
+  const segments = [serialized.slice(0, 700), serialized.slice(700)]
+  panel = await mount(panelModule, { host: mockHost({ requests: {
+    'board.get': initial,
+    'board.readPart': ({ revision, index }) => revision === 2 ? segments[index] ?? null : null
+  } }) })
+  assert.ok(panel.find({ text: initial.cards[0].title }))
+  await panel.post('board.changed', { ...next, cards: [], workspaces: [], parts: 2 })
+  assert.ok(panel.find({ text: '分片中的待审会话' }))
+  assert.ok(panel.find({ text: next.cards[1].title }))
+  assert.equal(panel.errors.length, 0)
+})
+
 function sampleSnapshot(showCompleted = false): BoardSnapshot {
   return {
     cards: [

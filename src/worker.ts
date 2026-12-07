@@ -16,6 +16,8 @@ import type {
 } from './protocol'
 import { bareSessionId, canCheckLocationClosure, createOrcaCliAdapter, type OrcaCliAdapter, type SessionCatalog } from './orcaCli'
 import { buildGraph, canArchiveClosedTab, isActive, isArchived, isBlocked, workspaceKey } from './graph'
+import { splitJson, utf8Bytes, VALUE_BUDGET } from './payload'
+import { loadReviewStore, saveReviewStore } from './storage'
 import {
   archiveRetainedCard,
   buildCards,
@@ -24,7 +26,6 @@ import {
   isWorkspaceHidden,
   markCardDone,
   markCardWorking,
-  normalizeStore,
   parseHiddenWorkspaces,
   reconcileSessions,
   reopenCardToReview,
@@ -32,7 +33,6 @@ import {
   type PersistedReviewStore
 } from './state'
 
-const STORE_KEY = 'review-store-v1'
 const CLOSE_TAB_SETTING = 'closeTabOnComplete'
 const POLL_INTERVAL_MS = 15_000
 const DEBOUNCE_MS = 400
@@ -57,6 +57,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let catalog: SessionCatalog | undefined
   let graph = buildGraph([])
   let revision = 0
+  const boardParts = new Map<number, string[]>()
   let focusRevision = 0
   let openSequence = 0
   let navigation: Promise<unknown> = Promise.resolve()
@@ -118,13 +119,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  async function saveStore(store: PersistedReviewStore): Promise<void> {
-    // Orca storage checks the JSON value before encoding it, including optional fields.
-    await orca.storage.set(STORE_KEY, JSON.parse(JSON.stringify(store)))
+  function saveStore(store: PersistedReviewStore): Promise<PersistedReviewStore> {
+    return saveReviewStore(orca.storage, store, liveSessions, graph)
   }
 
   async function loadStore(): Promise<PersistedReviewStore> {
-    return normalizeStore(await orca.storage.get(STORE_KEY))
+    return loadReviewStore(orca.storage)
   }
 
   type WorkspaceContext = Awaited<ReturnType<typeof getWorkspaceContext>>
@@ -294,11 +294,36 @@ export default function activate(orca: OrcaWorkerApi): void {
     return serial(async () => buildSnapshot(await loadStore()))
   }
 
+  function snapshotForPanel(snapshot: BoardSnapshot): BoardSnapshot {
+    const json = JSON.stringify(snapshot)
+    const id = snapshot.revision
+    if (utf8Bytes(json) < VALUE_BUDGET || id === undefined) return snapshot
+    let parts = boardParts.get(id)
+    if (!parts) {
+      parts = splitJson(json)
+      boardParts.set(id, parts)
+      if (boardParts.size > 4) {
+        const oldest = boardParts.keys().next().value
+        if (oldest !== undefined) boardParts.delete(oldest)
+      }
+    }
+    return {
+      revision: id, parts: parts.length, cards: [], workspaces: [], focusedWorkspace: null,
+      settings: { ...snapshot.settings, hiddenWorkspaces: [] }, counts: snapshot.counts,
+      refreshedAt: snapshot.refreshedAt, error: null
+    }
+  }
+
+  function postSnapshot(snapshot: BoardSnapshot): BoardSnapshot {
+    const payload = snapshotForPanel(snapshot)
+    if (!disposed) orca.panels.post('board.changed', payload)
+    return payload
+  }
+
   async function publish(store: PersistedReviewStore): Promise<BoardSnapshot> {
     const snapshot = await buildSnapshot(store)
     await updateStatusBar(snapshot.counts)
-    orca.panels.post('board.changed', snapshot)
-    return snapshot
+    return postSnapshot(snapshot)
   }
 
   async function collectCatalog(): Promise<{
@@ -311,7 +336,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const activityAtStart = activityRevision
     const focusAtStart = focusEvent
     try {
-      const prior = await loadStore()
+      const prior = await serial(loadStore)
       const scan = await cli.scan(Object.values(prior.records).flatMap((record) =>
         record.session ? [{ session: record.session, edge: record.edge, humanReplyAt: record.pendingReplyAt }] : []))
       const listed = new Set(scan.sessions.map((session) => session.id))
@@ -352,9 +377,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const prevStore = await loadStore()
     if (!result) {
       if (refreshedAt === 0) graph = restoreGraph(prevStore, [], [], Date.now(), false)
-      const snapshot = await buildSnapshot(prevStore)
-      if (!disposed) orca.panels.post('board.changed', snapshot)
-      return snapshot
+      return postSnapshot(await buildSnapshot(prevStore))
     }
     catalog = result.scan
     lastError = null
@@ -397,8 +420,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       now,
       seedExistingDoneOnFirstRun: fullSettings.seedExistingDoneOnFirstRun
     }, graph)
+    const saved = await saveStore(nextStore)
     refreshedAt = now
-    await saveStore(nextStore)
 
     if (fullSettings.notifyOnReviewReady && newlyInReview.length > 0) {
       const visibleNew = newlyInReview.filter((s) => !isWorkspaceHidden(s.workspace, fullSettings.hiddenWorkspaces))
@@ -423,10 +446,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
-    const snapshot = await buildSnapshot(nextStore)
+    const snapshot = await buildSnapshot(saved)
     await updateStatusBar(snapshot.counts)
-    if (!disposed) orca.panels.post('board.changed', snapshot)
-    return snapshot
+    return postSnapshot(snapshot)
   }
 
   function refresh(): Promise<BoardSnapshot> {
@@ -467,8 +489,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     await readHostFocus(true)
     if (input?.refresh || refreshedAt === 0) return refresh()
-    return readSnapshot()
+    return snapshotForPanel(await readSnapshot())
   })
+
+  orca.panels.handle('board.readPart', ({ revision, index }) => boardParts.get(revision)?.[index] ?? null)
 
   orca.panels.handle('board.setCloseTabOnComplete', async ({ checked }) => serial(async () => {
     if (typeof checked !== 'boolean') throw new Error('无法读取关闭标签设置')
@@ -506,13 +530,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       const next = session && !card.unavailable ? markCardDone(store, session, Date.now()) :
         record ? archiveRetainedCard(store, record, Date.now()) : null
       if (!next) return { ok: false, message: '找不到可归档的对话记录' }
-      await saveStore(next)
+      const saved = await saveStore(next)
       if (!session || card.unavailable || !(await readSettings()).closeTabOnComplete) {
-        return { ok: true, snapshot: await publish(next) }
+        return { ok: true, snapshot: await publish(saved) }
       }
       if (session.botHome === true || isActive(session)) {
         return { ok: true, message: session.botHome === true ? '已确认完成。保留 Bot 主聊天' : '已确认完成。保留正在运行的标签',
-          snapshot: await publish(next) }
+          snapshot: await publish(saved) }
       }
       const activity = activityRevision
       const focus = focusEvent
@@ -521,10 +545,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       const status = await cli.closeSessionTab(session, stillCurrent).catch(() => 'unknown')
       if (status === 'closed') {
         const archived = recordClosedTab(next, session)
-        await saveStore(archived)
-        return { ok: true, message: '已确认完成并关闭标签', snapshot: await publish(archived) }
+        return { ok: true, message: '已确认完成并关闭标签', snapshot: await publish(await saveStore(archived)) }
       }
-      return { ok: true, snapshot: await publish(next), message: status === 'other-workspace'
+      return { ok: true, snapshot: await publish(saved), message: status === 'other-workspace'
         ? '已确认完成。该标签位于其他工作区，未自动关闭' : '已确认完成。未能核实并关闭标签' }
     })
   })
@@ -539,8 +562,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         return { ok: false, message: '该对话已关闭、正在进行或不属于根任务' }
       }
       const next = reopenCardToReview(store, session, Date.now())
-      await saveStore(next)
-      return { ok: true, snapshot: await publish(next) }
+      return { ok: true, snapshot: await publish(await saveStore(next)) }
     })
   })
 
@@ -559,7 +581,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const initialWorkspace = workspaceHint
     const current = () => sequence === openSequence && !disposed
     const result = (kind: Exclude<OpenCardResult['kind'], 'focused'>, message: string, snapshot?: BoardSnapshot): OpenCardResult =>
-      ({ kind, requestId, ok: false, focus: snapshot?.focus ?? currentFocus, message, ...(snapshot ? { snapshot } : {}) })
+      ({ kind, requestId, ok: false, focus: snapshot?.focus ?? currentFocus, message,
+        ...(snapshot ? { snapshot: snapshot.parts ? snapshot : snapshotForPanel(snapshot) } : {}) })
     const superseded = () => result('superseded', '已选择另一条对话')
     const open = async (): Promise<OpenCardResult> => {
       if (!current()) return superseded()
@@ -584,8 +607,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         const latest = graph.nodes.get(id)
         if (!stillCurrent() || latest !== session || isActive(latest)) return undefined
         const next = recordClosedTab(stored, latest)
-        await saveStore(next)
-        return publish(next)
+        return publish(await saveStore(next))
       })
       if (session.botName && session.botHome !== true) {
         let context = await readHostFocus()
@@ -620,8 +642,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         const snap = await readSnapshot()
         if (!stillCurrent()) return superseded()
         if (snap.focus?.focusedSessionId !== id) return result('unverified', 'Orca 未确认 Bot 支线标签获得焦点', snap)
-        orca.panels.post('board.changed', snap)
-        return { kind: 'focused', ok: true, requestId, focus: snap.focus, snapshot: snap }
+        return { kind: 'focused', ok: true, requestId, focus: snap.focus, snapshot: postSnapshot(snap) }
       }
       const activity = activityRevision
       const location = await cli.getSessionLocation(session)
@@ -713,8 +734,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!confirmed || snap.focus?.focusedSessionId !== id) {
         return result(workspaceOnly ? 'workspace-only' : 'unverified', message, snap)
       }
-      orca.panels.post('board.changed', snap)
-      return { kind: 'focused', ok: true, requestId, focus: snap.focus, snapshot: snap }
+      return { kind: 'focused', ok: true, requestId, focus: snap.focus, snapshot: postSnapshot(snap) }
     }
     const queued = navigation.then(open).catch((error) => {
       orca.log(`打开原生会话失败：${String(error)}`)
@@ -740,8 +760,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       liveSessions = liveSessions.map((session) => session.id === id ? working : session)
       graph = buildGraph([...graph.nodes.values()].map((session) => session.id === id ? working : session),
         [...graph.edges.values()], catalog?.edges ?? [])
-      await saveStore(nextStore)
-      const snapshot = await publish(nextStore)
+      const snapshot = await publish(await saveStore(nextStore))
       return { ok: true, ...(sent.message ? { message: sent.message } : {}), snapshot }
     })
   })
@@ -772,8 +791,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   async function buildSnapshotFromStorage(): Promise<void> {
-    const snapshot = await readSnapshot()
-    if (!disposed) orca.panels.post('board.changed', snapshot)
+    postSnapshot(await readSnapshot())
   }
 
   const subSettings = orca.settings.onDidChange(() => {

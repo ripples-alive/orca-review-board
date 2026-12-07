@@ -47,9 +47,21 @@ export interface PersistedReviewStore {
   /** One-time migration flag to clear legacy pre-v2 misclassified `pendingHumanTurn` on active delegated handoffs. */
   delegationMigrationV3?: boolean
   records: Record<string, StoredSessionRecord>
+  completedHistory?: Record<string, CompletedTurn>
 }
 
-const PRUNE_AFTER_MS = 7 * 24 * 60 * 60 * 1000
+type CompletedTurn = Pick<StoredSessionRecord, 'lastRawState' | 'lastUpdatedAt' | 'lastReplyHash' |
+  'completedAt' | 'completedTurnAt' | 'completedReplyHash' | 'lastSeenAt' | 'lastPromptHash' |
+  'inputRevision' | 'completedInputRevision'>
+
+export function completedTurn(record: StoredSessionRecord): CompletedTurn {
+  const { lastRawState, lastUpdatedAt, lastReplyHash, completedAt, completedTurnAt, completedReplyHash,
+    lastSeenAt, lastPromptHash, inputRevision, completedInputRevision } = record
+  return { lastRawState, lastUpdatedAt, lastReplyHash, completedAt, completedTurnAt, completedReplyHash,
+    lastSeenAt, lastPromptHash, inputRevision, completedInputRevision }
+}
+
+const COMPLETED_CARD_LIMIT = 30
 const QUICK_REPLY_GRACE_MS = 20_000
 const CHILD_HANDOFF_GRACE_MS = 45_000
 const STALE_DISCOVERY_MS = 10 * 60 * 1000
@@ -67,6 +79,7 @@ export function normalizeStore(raw: unknown): PersistedReviewStore {
     version: 1,
     bootstrapped: Boolean(v.bootstrapped),
     ...(v.delegationMigrationV3 ? { delegationMigrationV3: true } : {}),
+    ...(v.completedHistory && typeof v.completedHistory === 'object' ? { completedHistory: v.completedHistory } : {}),
     records: Object.fromEntries(Object.entries(v.records).flatMap(([id, record]) => {
       if (!record || typeof record !== 'object' || !['review', 'working', 'done'].includes(record.bucket)) return []
       if (record.session || !record.snapshot) return [[id, record]]
@@ -201,12 +214,10 @@ export function restoreGraph(
   const nodes = new Map(sessions.map((session) => [session.id, session]))
   const previousEdges: ParentEdge[] = []
   const observed = new Set(edges.filter((e) => e.evidence !== 'addressed-mail').map((e) => e.child))
-  const referenced = new Set([...edges, ...Object.values(store.records).flatMap((record) => record.edge ? [record.edge] : [])]
-    .map((edge) => edge.parent))
   for (const record of Object.values(store.records)) {
+    if (record.edge) previousEdges.push(record.edge)
     const previous = record.session
     if (!previous) continue
-    if (record.edge) previousEdges.push(record.edge)
     const live = nodes.get(previous.id)
     if (live) {
       if (previous.verifiedIndependentInput && previous.dispatchId === live.dispatchId && previous.worktreeId === live.worktreeId &&
@@ -225,7 +236,6 @@ export function restoreGraph(
       continue
     }
     const reason = archived.get(previous.id) ?? record.archivedBy
-    if (record.bucket === 'done' && !referenced.has(previous.id) && now - record.lastSeenAt > PRUNE_AFTER_MS) continue
     const stale = complete && (previous.hostId === 'local' || !previous.hostId) && now - record.lastSeenAt > STALE_DISCOVERY_MS
     nodes.set(previous.id, {
       ...previous,
@@ -267,15 +277,17 @@ export function reconcileSessions(
 ): ReconcileResult {
   const prev = normalizeStore(prevInput)
   const nextRecords: Record<string, StoredSessionRecord> = {}
-  const liveIds = new Set<string>()
+  const completedHistory = { ...prev.completedHistory }
   const newlyInReview: LiveSession[] = []
   const isFirstRun = !prev.bootstrapped
   const activity = descendantActivity(graph)
 
   const currentIds = new Set(sessions.map((session) => session.id))
   for (const s of graph.nodes.values()) {
-    liveIds.add(s.id)
-    const old = prev.records[s.id]
+    const archivedTurn = Object.hasOwn(completedHistory, s.id) ? completedHistory[s.id] : undefined
+    const old: StoredSessionRecord | undefined = prev.records[s.id] ?? (archivedTurn && {
+      ...archivedTurn, id: s.id, bucket: 'done', reviewSinceAt: null
+    })
     const isRoot = graph.membership.get(s.id)?.kind === 'root'
     const activeChildren = Math.max(s.activeChildCount ?? 0, activity.get(s.id) ?? 0)
     const missing = !currentIds.has(s.id)
@@ -584,18 +596,17 @@ export function reconcileSessions(
   }
 
   for (const [id, rec] of Object.entries(prev.records)) {
-    if (liveIds.has(id)) continue
-    if (rec.bucket !== 'done' || options.now - rec.lastSeenAt <= PRUNE_AFTER_MS) {
-      nextRecords[id] = rec
-    }
+    if (!graph.nodes.has(id)) nextRecords[id] = rec
   }
+  for (const id of Object.keys(nextRecords)) delete completedHistory[id]
 
   return {
     store: {
       version: 1,
       bootstrapped: prev.bootstrapped || sessions.length > 0,
       delegationMigrationV3: Boolean(prev.delegationMigrationV3 || sessions.length > 0),
-      records: nextRecords
+      records: nextRecords,
+      completedHistory
     },
     newlyInReview
   }
@@ -736,7 +747,7 @@ export function archiveRetainedCard(
 
 export function buildChildCard(child: LiveSession): ChildTaskItem {
   return {
-    id: child.id, title: child.title, agent: child.agent, workspace: child.workspace,
+    id: child.id, title: child.title.slice(0, 160), agent: child.agent, workspace: child.workspace,
     workspaceKey: workspaceKey(child), rawState: child.queued ? 'working' : child.rawState,
     needsDecision: isBlocked(child), updatedAt: child.updatedAt,
     unavailable: child.availability !== 'open' && child.availability !== undefined, children: []
@@ -752,6 +763,7 @@ export function buildCards(
 ): { cards: ReviewCard[]; workspaces: WorkspaceOption[]; counts: { review: number; working: number; done: number } } {
   const cards: ReviewCard[] = []
   const wsMap = new Map<string, WorkspaceOption>()
+  const liveIds = new Set(sessions.map((session) => session.id))
   const activity = descendantActivity(graph)
   const visible = (s: LiveSession) => !isWorkspaceHidden(s.workspace, hiddenWorkspaces)
 
@@ -759,6 +771,7 @@ export function buildCards(
     const s = graph.nodes.get(id)
     if (!s || !visible(s)) continue
     const rec = store.records[id]
+    if (!rec && !liveIds.has(id)) continue
     const activeChildCount = Math.max(s.activeChildCount ?? 0, activity.get(id) ?? 0)
     const staleBlock = isStaleBlock(s, rec, now)
     const needsDecision = isBlocked(s) && !staleBlock && s.availability !== 'unknown'
@@ -784,7 +797,7 @@ export function buildCards(
       const card = show ? buildChildCard(displayedChild) : undefined
       if (!isArchived(child) && (displayedChild.rawState === 'blocked' || displayedChild.rawState === 'waiting')) {
         blockedChildCount += 1
-        if (card) blockedChildren.push({ id: child.id, title: child.title, state: displayedChild.rawState, navigable: !card.unavailable })
+        if (card) blockedChildren.push({ id: child.id, title: card.title, state: displayedChild.rawState, navigable: !card.unavailable })
         else if (parent) parent.blockedChildCount = (parent.blockedChildCount ?? 0) + 1
       }
       if (card) {
@@ -809,7 +822,8 @@ export function buildCards(
       needsSummary: rec?.needsSummary === true,
       waitingForChildren: bucket === 'working' && (activeChildCount > 0 || Boolean(rec?.waitingForChildren)),
       worktreeId: s.worktreeId, workspace: s.workspace, repo: s.repo, paneKey: s.paneKey,
-      title: s.title || s.workspace || '未命名对话', replyPreview: compactReply(s.lastAssistantMessage),
+      title: (s.title || s.workspace || '未命名对话').slice(0, 160),
+      replyPreview: bucket === 'done' ? '' : compactReply(s.lastAssistantMessage),
       updatedAt: s.updatedAt, reviewSinceAt: rec?.reviewSinceAt ?? null, completedAt: rec?.completedAt ?? null
     })
 
@@ -838,5 +852,6 @@ export function buildCards(
   const counts = { review: 0, working: 0, done: 0 }
   for (const c of cards) counts[c.bucket] += 1
 
-  return { cards, workspaces, counts }
+  let completedCards = 0
+  return { cards: cards.filter((card) => card.bucket !== 'done' || ++completedCards <= COMPLETED_CARD_LIMIT), workspaces, counts }
 }

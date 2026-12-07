@@ -152,7 +152,32 @@ function reconcileTransientUi(snap: BoardSnapshot): void {
   }
 }
 
-function applySnapshot(snap: BoardSnapshot): void {
+let pendingParts: { revision: number; snapshot: Promise<BoardSnapshot> } | undefined
+
+async function applySnapshot(snap: BoardSnapshot): Promise<void> {
+  if (snap.revision !== undefined && snap.parts) {
+    const { revision, parts } = snap
+    if (revision <= (read(board)?.revision ?? -1) || revision < (pendingParts?.revision ?? -1)) return
+    if (pendingParts?.revision !== revision) {
+      const snapshot = Promise.all(Array.from({ length: parts }, (_, index) =>
+        plugin.request('board.readPart', { revision, index }))).then((chunks): BoardSnapshot => {
+        if (chunks.some((chunk) => chunk === null)) throw new Error('看板已更新，请刷新后重试')
+        return JSON.parse(chunks.join(''))
+      })
+      pendingParts = { revision, snapshot }
+    }
+    const pending = pendingParts
+    try {
+      snap = await pending.snapshot
+      if (pendingParts !== pending) return
+    } catch (error) {
+      if (pendingParts !== pending) return
+      throw error
+    } finally {
+      if (pendingParts === pending) pendingParts = undefined
+    }
+  }
+  if (panelSignal?.aborted) return
   if ((snap.revision ?? 0) < (read(board)?.revision ?? 0)) return
   reconcileTransientUi(snap)
   set(board, snap)
@@ -164,7 +189,7 @@ async function fetchBoard(refresh: boolean): Promise<void> {
   if (!read(board)) set(loading, true)
   try {
     const snap = await plugin.request('board.get', { refresh })
-    applySnapshot(snap)
+    await applySnapshot(snap)
     if (refresh) showNotice(null)
   } catch (err) {
     showNotice({ tone: 'danger', text: `刷新失败：${(err as Error).message}` })
@@ -177,7 +202,7 @@ async function handleComplete(id: string): Promise<void> {
   setBusy(id, true)
   try {
     const res = await plugin.request('card.complete', { id })
-    if (res.snapshot) applySnapshot(res.snapshot)
+    if (res.snapshot) await applySnapshot(res.snapshot)
     if (res.ok) {
       showNotice(res.message ? { tone: 'neutral', text: res.message } : null, 4500)
     } else {
@@ -195,7 +220,7 @@ async function setCloseTabOnComplete(checked: boolean): Promise<void> {
   showNotice(null)
   set(savingSettings, true)
   try {
-    applySnapshot(await plugin.request('board.setCloseTabOnComplete', { checked }))
+    await applySnapshot(await plugin.request('board.setCloseTabOnComplete', { checked }))
   } catch {
     showNotice({ tone: 'danger', text: '关闭标签设置保存失败' })
   } finally {
@@ -207,7 +232,7 @@ async function handleReopen(id: string): Promise<void> {
   setBusy(id, true)
   try {
     const res = await plugin.request('card.reopen', { id })
-    if (res.snapshot) applySnapshot(res.snapshot)
+    if (res.snapshot) await applySnapshot(res.snapshot)
     if (res.ok) {
       showNotice(null)
     } else {
@@ -233,11 +258,11 @@ async function handleOpen(card: ReviewCard | ChildTaskItem): Promise<void> {
   try {
     const res = await plugin.request('card.open', { id, requestId })
     if (res.requestId !== String(openSeq)) return
-    if (res.snapshot) applySnapshot(res.snapshot)
+    if (res.snapshot) await applySnapshot(res.snapshot)
     else {
       const snapshot = read(board)
       if (snapshot && res.focus.focusRevision >= (snapshot.focus?.focusRevision ?? 0)) {
-        applySnapshot({ ...snapshot, focus: res.focus, focusedWorkspace: res.focus.focusedWorkspace })
+        await applySnapshot({ ...snapshot, focus: res.focus, focusedWorkspace: res.focus.focusedWorkspace })
       }
     }
     if (res.kind !== 'superseded' && res.message) {
@@ -297,7 +322,7 @@ async function handleSendReply(id: string, value = read(replyDraft)): Promise<vo
   try {
     const res = await plugin.request('card.reply', { id, text })
     if (signal?.aborted) return
-    if (res.snapshot) applySnapshot(res.snapshot)
+    if (res.snapshot) await applySnapshot(res.snapshot)
     if (res.ok) {
       set(replyingId, null)
       set(replyDraft, '')
@@ -320,7 +345,9 @@ export function setup(ctx: PanelContext): void {
   panelSignal = ctx.signal
   ctx.subscriptions.push(
     plugin.on('board.changed', (snap) => {
-      applySnapshot(snap)
+      void applySnapshot(snap).catch((err: Error) => {
+        if (!ctx.signal.aborted) showNotice({ tone: 'danger', text: `刷新失败：${err.message}` })
+      })
     })
   )
   void fetchBoard(true).then(() => {

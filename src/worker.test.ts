@@ -1,7 +1,8 @@
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
-import type { LiveSession } from './protocol'
+import type { BoardSnapshot, LiveSession } from './protocol'
 import { hashText } from './state'
 import { Buffer } from 'node:buffer'
+import { createHash } from 'node:crypto'
 import type { OrcaCliAdapter } from './orcaCli'
 import * as workerModule from './worker'
 
@@ -756,6 +757,71 @@ test('refresh repairs oversized legacy storage and preserves live cards, edges a
     assert.equal(snap.cards.find((card) => card.id === 'history-229')?.bucket, 'done')
     assert.equal(snap.cards.find((card) => card.id === 'history-228')?.bucket, 'review')
     assert.deepEqual(snap.cards.find((card) => card.id === 'parent')?.children?.map((item) => item.id), ['child'])
+  } finally {
+    await restarted.deactivate()
+  }
+})
+
+test('large active boards and a thousand history entries fit the per-value and per-message budgets', async () => {
+  const now = Date.now()
+  const storeKey = 'review-store-v1'
+  const sessionsRef = { list: Array.from({ length: 550 }, (_, i): LiveSession => ({
+    id: 'active-' + i, kind: 'chat', agent: 'codex', rawState: 'working',
+    worktreeId: 'ws-' + i, workspace: '工作区' + i, paneKey: 'p-' + i, repo: 'repo',
+    title: '进行中会话（🧪）'.repeat(35), updatedAt: now, lastAssistantMessage: '',
+    places: Array.from({ length: 15 }, (_, j) => createHash('sha256').update(`${i}:${j}`).digest('hex'))
+  })) }
+  const oldTime = now - 8 * 24 * 60 * 60 * 1000
+  const records = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => {
+    const id = 'old-' + i
+    return [id, {
+      id, bucket: 'done', lastRawState: 'done', lastUpdatedAt: oldTime, lastSeenAt: oldTime,
+      completedAt: oldTime, completedTurnAt: oldTime, reviewSinceAt: null,
+      lastReplyHash: hashText('旧回复'), completedReplyHash: hashText('旧回复')
+    }]
+  }))
+  const storage = new Map<string, unknown>([[storeKey, { version: 1, bootstrapped: true, records }]])
+  let failNextPage = false
+  const host = mockHost({ results: {
+    'storage.get': ({ key }: { key: string }) => ({ value: storage.get(key) ?? null }),
+    'storage.keys': () => ({ keys: [...storage.keys()] }),
+    'storage.delete': ({ key }: { key: string }) => { storage.delete(key); return { ok: true } },
+    'storage.set': ({ key, value }: { key: string; value: unknown }) => {
+      assert.ok(Buffer.byteLength(JSON.stringify(value), 'utf8') < 200 * 1024)
+      if (failNextPage && key !== storeKey) throw new Error('storage interrupted')
+      storage.set(key, value)
+      return { ok: true }
+    }
+  } })
+  workerModule.__setCliAdapterForTests(makeMockCli(sessionsRef))
+  const savedIds = sessionsRef.list.map(({ id }) => id).sort()
+  const worker = await mountWorker(workerModule, { host })
+  async function expectAllCards(bridge: typeof worker) {
+    const header = await bridge.request('board.get', { refresh: true })
+    const { revision, parts } = header
+    if (!parts || revision === undefined) throw new Error('expected a bounded snapshot with parts')
+    const segments = await Promise.all(Array.from({ length: parts }, (_, index) =>
+      bridge.request('board.readPart', { revision, index })))
+    assert.ok(segments.every((segment) => segment !== null && Buffer.byteLength(JSON.stringify(segment), 'utf8') < 200 * 1024))
+    const snapshot: BoardSnapshot = JSON.parse(segments.join(''))
+    assert.deepEqual(snapshot.cards.filter((card) => card.bucket === 'working').map(({ id }) => id).sort(), savedIds)
+    for (const { payload } of bridge.posts) assert.ok(Buffer.byteLength(JSON.stringify(payload), 'utf8') < 200 * 1024)
+  }
+  try {
+    await expectAllCards(worker)
+    assert.ok(storage.size > 1)
+    const previous = storage.get(storeKey)
+    sessionsRef.list = []
+    failNextPage = true
+    await assert.rejects(() => worker.request('board.get', { refresh: true }), /storage interrupted/)
+    assert.equal(storage.get(storeKey), previous)
+  } finally {
+    await worker.deactivate()
+  }
+  failNextPage = false
+  const restarted = await mountWorker(workerModule, { host })
+  try {
+    await expectAllCards(restarted)
   } finally {
     await restarted.deactivate()
   }

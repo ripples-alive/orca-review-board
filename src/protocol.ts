@@ -116,6 +116,7 @@ export interface BoardSettingsView {
 
 export interface BoardSnapshot {
   revision?: number
+  parts?: number
   focus?: FocusState
   warnings?: string[]
   unresolvedBlocked?: ChildTaskItem[]
@@ -149,6 +150,10 @@ declare module 'orca' {
     'board.get': {
       input: { refresh?: boolean }
       output: BoardSnapshot
+    }
+    'board.readPart': {
+      input: { revision: number; index: number }
+      output: string | null
     }
     'board.setCloseTabOnComplete': {
       input: { checked: boolean }
