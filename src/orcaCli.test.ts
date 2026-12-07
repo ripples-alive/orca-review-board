@@ -638,7 +638,7 @@ test('Chat closure checks idle status after taking the tab snapshot', async () =
   for (const bot of [true, false]) {
     const { fixture, session, adapter } = tabFixture(bot)
     await adapter.scan()
-    fixture.after = [homeTab, newTab]
+    fixture.after = bot ? [homeTab, newTab] : [newTab]
     fixture.wakeOnTabRead = true
     assert.equal(await adapter.closeSessionTab(session, () => true), 'unknown')
     assert.equal(fixture.calls.some((args) => argsKey(args) === 'computer click'), false)

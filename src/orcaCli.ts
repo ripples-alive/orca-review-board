@@ -5,7 +5,7 @@ import path from 'node:path'
 import type { LiveSession, RawAgentState } from './protocol'
 
 import { hashText } from './state'
-import { isActive, sessionKey, type Availability, type Coverage, type ParentEdge, type Source } from './graph'
+import { canArchiveClosedTab, isActive, sessionKey, type Availability, type Coverage, type ParentEdge, type Source } from './graph'
 
 export interface SessionCatalog {
   sessions: LiveSession[]
@@ -39,9 +39,30 @@ export interface OrcaCliAdapter {
 const ORCA_BUNDLE_ID = 'com.stablyai.orca'
 const JUMP_BUTTON = /^\s*(\d+) button (?:搜索 bots、工作区和浏览器标签页|搜索工作树和浏览器标签页|Search bots, workspaces, and browser tabs|Search worktrees and browser tabs)\s*$/m
 const JUMP_INPUT = /\bcombo box \(expanded, settable\) (?:跳转到|Jump to)(?:\.\.\.|…)/
-const BOT_HOME = /, (?:主聊天[：:]|Home Chat[：:])/
-const BOT_SIDE = /^(.+), (?:支线聊天[：:]|Side Chat[：:])/i
+const BOT_TAB_ROLES = [
+  { home: true, suffix: ', 主聊天：bot 的主要对话。它的记忆、自动化以及他人的请求都会汇集到这里' },
+  { home: false, suffix: ', 支线聊天：与此 bot 讨论另一个话题' },
+  { home: true, suffix: ", Home: the bot's main chat. Its memory, automations and requests from others land here." },
+  { home: false, suffix: ', Side chat: a separate topic with this bot.' },
+  { home: true, suffix: ', Home：機器人的主要聊天。它的記憶、自動化和他人的請求都會送到這裡。' },
+  { home: false, suffix: ', 旁支聊天：與此機器人討論的另一個獨立主題。' }
+]
 const CLIPPED_TITLE = /(?:…|\.\.\.)$/
+
+function botTabIdentity(label: string) {
+  const role = BOT_TAB_ROLES.find(({ suffix }) => label.endsWith(suffix))
+  return role && { home: role.home, title: label.slice(0, -role.suffix.length) }
+}
+
+function isClippedPrefixOf(label: string, title: string): boolean {
+  if (label === title || !CLIPPED_TITLE.test(label)) return false
+  const prefix = label.replace(CLIPPED_TITLE, '').trimEnd()
+  return title.length > prefix.length && title.startsWith(prefix)
+}
+
+export function canCheckLocationClosure(session: LiveSession): boolean {
+  return canArchiveClosedTab(session) && !session.botName && session.botHome === undefined && session.repo !== 'Bots'
+}
 
 type TabStrip = {
   args: string[]
@@ -85,27 +106,37 @@ function parseTabStrip(result: unknown, args: string[], windowId: number): TabSt
 
 function matchBotSideTab(strip: TabStrip, session: LiveSession, chats: JsonRow[]) {
   const title = session.title
-  if (session.botHome !== false || !title || CLIPPED_TITLE.test(title) ||
-      strip.tabs.filter(({ label }) => BOT_HOME.test(label)).length !== 1) return { kind: 'unknown' } as const
-  const sameTitle = chats.filter((chat) => str(chat.title).trim() === title)
-  if (sameTitle.length !== 1 || sameTitle[0].home !== false || sameTitle[0].closed !== false ||
-      formatSessionRef(str(sameTitle[0].id) || str(sameTitle[0].chatId)) !== nativeId(session)) {
-    return { kind: 'unknown' } as const
-  }
-  const sides = strip.tabs.filter(({ label }) => !BOT_HOME.test(label))
+  if (session.botHome !== false || !title) return { kind: 'unknown' } as const
+  const directory = chats.map((chat) => ({
+    id: formatSessionRef(str(chat.id) || str(chat.chatId)),
+    title: str(chat.title).trim(), home: chat.home, closed: chat.closed
+  }))
+  const sameTitle = directory.filter((chat) => chat.title === title)
+  if (sameTitle.length !== 1 || sameTitle[0].id !== nativeId(session) ||
+      sameTitle[0].home !== false || sameTitle[0].closed !== false ||
+      directory.some((chat) => chat.id !== sameTitle[0].id &&
+        (isClippedPrefixOf(title, chat.title) || isClippedPrefixOf(chat.title, title)))) return { kind: 'unknown' } as const
+
+  let homes = 0
   const matching = []
-  for (const tab of sides) {
-    const visible = tab.label.match(BOT_SIDE)?.[1]
-    if (!visible) return { kind: 'unknown' } as const
-    if (CLIPPED_TITLE.test(visible)) {
-      if (title.startsWith(visible.replace(CLIPPED_TITLE, '').trimEnd())) return { kind: 'unknown' } as const
-    } else if (visible === title) matching.push(tab)
-    if (!chats.some((chat) => chat.closed === false && chat.home === false &&
-        (str(chat.title).trim() === visible ||
-          (CLIPPED_TITLE.test(visible) && str(chat.title).trim().startsWith(visible.replace(CLIPPED_TITLE, '').trimEnd()))))) {
+  for (const tab of strip.tabs) {
+    const identity = botTabIdentity(tab.label)
+    if (!identity) return { kind: 'unknown' } as const
+    if (identity.home) {
+      homes += 1
+      continue
+    }
+    if (identity.title === title) {
+      matching.push(tab)
+      continue
+    }
+    if (isClippedPrefixOf(identity.title, title) ||
+        !directory.some((chat) => chat.closed === false && chat.home === false &&
+          (chat.title === identity.title || isClippedPrefixOf(identity.title, chat.title)))) {
       return { kind: 'unknown' } as const
     }
   }
+  if (homes !== 1) return { kind: 'unknown' } as const
   if (!matching.length) return { kind: 'closed' } as const
   if (matching.length !== 1) return { kind: 'unknown' } as const
   return { kind: 'open', tab: matching[0] } as const
@@ -493,6 +524,15 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
     const data = row(res.result)
     return res.ok && formatSessionRef(str(data.orcaSessionId)) === nativeId(session) && Array.isArray(data.places)
       ? data : undefined
+  }
+
+  async function readIdlePlace(session: LiveSession): Promise<JsonRow | undefined> {
+    const data = await readPlaces(session)
+    const places = rows(data?.places)
+    const [place] = places
+    return data?.state !== 'working' && places.length === 1 && place.state === 'done' &&
+      place.paneKey === session.paneKey && place.worktreeId === session.worktreeId &&
+      (str(place.hostId) || 'local') === (session.hostId || 'local') ? place : undefined
   }
 
   function uniqueChatTitle(session: LiveSession, title: string): boolean {
@@ -1128,8 +1168,8 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
         canCheckClosure(session) {
           const workspace = workspaceRows.get(sessionKey(session.hostId || 'local', session.worktreeId))
           // A missing terminal can still be asleep. Only an active workspace supplies a
-          // safe closure check for terminals; Bot and chat checks still need an exact ID.
-          return Boolean(catalogComplete && statuses.get('worktrees') === 'complete' &&
+          // safe closure check for terminals. Bot tabs require a separate surface check.
+          return Boolean(canCheckLocationClosure(session) && catalogComplete && statuses.get('worktrees') === 'complete' &&
             (session.hostId || 'local') === 'local' && workspace && workspace.isArchived !== true &&
             workspace.status !== 'sleeping' && session.availability !== 'background' &&
             (session.kind === 'chat' || workspace.isActive === true))
@@ -1141,7 +1181,7 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
       const data = await readPlaces(session)
       if (!data || !Array.isArray(data.places)) return 'unknown'
       if (data.places.length === 0 && data.sleeping !== true && data.state !== 'sleeping') {
-        return session.botName && session.botHome !== true ? 'unknown' : 'closed'
+        return canCheckLocationClosure(session) && data.state !== 'working' ? 'closed' : 'unknown'
       }
       return rows(data.places).some((place) => str(place.paneKey) &&
         str(place.worktreeId) === session.worktreeId &&
@@ -1182,17 +1222,16 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
 
     async closeSessionTab(session, current) {
       if (!current() || session.rawState !== 'done' || isActive(session) ||
-          (session.botName && session.botHome !== false)) return 'unknown'
+          session.botHome === true || (session.botName && session.botHome !== false)) return 'unknown'
       const scope = await activeWorkspace(session)
       if (scope !== 'same') return scope === 'other' ? 'other-workspace' : 'unknown'
-      const places = rows((await readPlaces(session))?.places)
-      const [place] = places
-      if (places.length !== 1 || place.state !== 'done' || place.paneKey !== session.paneKey ||
-          place.worktreeId !== session.worktreeId ||
-          (str(place.hostId) || 'local') !== (session.hostId || 'local')) return 'unknown'
+      const place = await readIdlePlace(session)
+      if (!place || !current()) return 'unknown'
       if (session.kind === 'terminal') {
         const terminal = exactTerminal(session, await listTerminals(session))
-        if (!terminal || !current() || await activeWorkspace(session) !== 'same' || !current()) return 'unknown'
+        if (!terminal || !current() || await activeWorkspace(session) !== 'same') return 'unknown'
+        const confirmed = current() && await readIdlePlace(session)
+        if (!confirmed || !current()) return 'unknown'
         // The SDK method requires terminal:send. The official CLI closes the
         // same exact pane by runtime handle without broadening plugin grants.
         const reply = await run(['terminal', 'close', '--terminal', str(terminal.handle), '--json', ...onHost(session.hostId)])
@@ -1205,13 +1244,15 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
       if (!strip || !current()) return 'unknown'
       const bot = session.botName ? matchBotSideTab(strip, session, chats) : undefined
       const liveTitle = str(place.title).trim()
-      const git = !session.botName && !strip.tabs.some(({ label }) => BOT_HOME.test(label)) &&
+      const git = !session.botName && !strip.tabs.some(({ label }) => botTabIdentity(label)?.home) &&
         liveTitle && !CLIPPED_TITLE.test(liveTitle) && (liveTitle === session.title || liveTitle === session.activityTitle) &&
         uniqueChatTitle(session, liveTitle)
         ? findChatElementsInTree(strip.tree, liveTitle, lastSessions.flatMap((s) => [s.title, s.activityTitle || '']))[0]
         : undefined
       const target = bot?.kind === 'open' ? bot.tab : strip.tabs.find(({ index }) => index === git?.index)
       if (!target) return 'unknown'
+      const confirmed = await readIdlePlace(session)
+      if (!confirmed || !current() || str(confirmed.title).trim() !== liveTitle) return 'unknown'
       const after = await clickTab(strip, target.index, true)
       if (!after || await activeWorkspace(session) !== 'same') return 'unknown'
       const expected = strip.tabs.filter(({ index }) => index !== target.index).map(({ label }) => label)

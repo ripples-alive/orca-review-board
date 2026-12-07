@@ -56,6 +56,10 @@ export function isActive(session: LiveSession): boolean {
     (session.rawState === 'working' || isBlocked(session) || session.queued === true || (session.activeChildCount ?? 0) > 0)
 }
 
+export function canArchiveClosedTab(session: LiveSession): boolean {
+  return session.botHome !== true && session.rawState !== 'working' && !session.queued && !session.activeChildCount
+}
+
 export function buildGraph(
   sessions: readonly LiveSession[],
   observations: readonly ParentEdge[] = [],

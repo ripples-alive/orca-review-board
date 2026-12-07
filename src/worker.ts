@@ -14,8 +14,8 @@ import type {
   OpenCardResult,
   WorkspaceScopeSetting
 } from './protocol'
-import { bareSessionId, createOrcaCliAdapter, type OrcaCliAdapter, type SessionCatalog } from './orcaCli'
-import { buildGraph, isActive, isArchived, isBlocked, workspaceKey } from './graph'
+import { bareSessionId, canCheckLocationClosure, createOrcaCliAdapter, type OrcaCliAdapter, type SessionCatalog } from './orcaCli'
+import { buildGraph, canArchiveClosedTab, isActive, isArchived, isBlocked, workspaceKey } from './graph'
 import {
   archiveRetainedCard,
   buildCards,
@@ -36,10 +36,6 @@ const STORE_KEY = 'review-store-v1'
 const CLOSE_TAB_SETTING = 'closeTabOnComplete'
 const POLL_INTERVAL_MS = 15_000
 const DEBOUNCE_MS = 400
-
-function canArchiveClosedTab(session: LiveSession): boolean {
-  return session.rawState !== 'working' && !session.queued && !session.activeChildCount
-}
 
 let injectedAdapter: OrcaCliAdapter | null = null
 let activeStop: (() => void) | null = null
@@ -329,12 +325,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       const archived = new Map<string, 'closed' | 'released'>()
       const missing = Object.values(prior.records).flatMap((record) => {
         const session = record.session
-        if (!session || listed.has(session.id) || record.archivedBy) return []
+        if (!session || listed.has(session.id) || record.archivedBy || !canArchiveClosedTab(session)) return []
         if (scan.released.get(session.id) && scan.released.get(session.id) === session.scope) {
           archived.set(session.id, 'released')
           return []
         }
-        return scan.canCheckClosure(session) ? [session] : []
+        return canCheckLocationClosure(session) && scan.canCheckClosure(session) ? [session] : []
       })
       const count = Math.min(8, missing.length)
       const batch = Array.from({ length: count }, (_, i) => missing[(closureOffset + i) % missing.length])
@@ -631,7 +627,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       const location = await cli.getSessionLocation(session)
       if (!current()) return superseded()
       if (location === 'closed') {
-        if (!catalog?.canCheckClosure(session)) return result('unverified', '暂时无法确认标签是否关闭')
+        if (!canCheckLocationClosure(session) || !catalog?.canCheckClosure(session)) {
+          return result('unverified', '暂时无法确认标签是否关闭')
+        }
         const snap = await archiveIfClosed(() => current() && activityRevision === activity)
         return current() ? snap ? result('closed', closedNotice, snap) :
           result('unverified', '暂时无法确认标签是否关闭') : superseded()

@@ -191,6 +191,8 @@ async function handleComplete(id: string): Promise<void> {
 }
 
 async function setCloseTabOnComplete(checked: boolean): Promise<void> {
+  if (read(savingSettings)) return
+  showNotice(null)
   set(savingSettings, true)
   try {
     applySnapshot(await plugin.request('board.setCloseTabOnComplete', { checked }))
@@ -627,11 +629,11 @@ export default function Panel() {
       </Row>
 
       {read(showingSettings) ? (
-        <Stack gap="xs">
+        <Box direction="column" gap="xs" padding="sm" radius="md" border background="muted">
           <Switch label="确认完成时关闭标签" checked={data.settings.closeTabOnComplete}
             disabled={read(savingSettings)} onChange={setCloseTabOnComplete} />
-          <Text size="xs" muted>确认完成时顺手关闭对应标签，自动保护 Bot 主聊天。</Text>
-        </Stack>
+          <Text size="xs" muted>默认开启。确认完成时顺手关闭对应标签，自动保护 Bot 主聊天。</Text>
+        </Box>
       ) : null}
 
       <Select
