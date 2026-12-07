@@ -49,7 +49,8 @@ function snapshot(cards: ReviewCard[], root?: ReviewCard, focusedId = root?.id, 
       focusRevision: 1, focusedSessionId: focusedId ?? null, activeCardId: root?.id ?? null,
       workspaceKey: root?.workspaceKey ?? null, focusedWorktreeId: root?.worktreeId ?? null, focusedWorkspace: root?.workspace ?? null
     },
-    settings: { workspaceScope: 'all', showCompleted, showLastReply: true, notifyOnReviewReady: false, hiddenWorkspaces: [] },
+    settings: { workspaceScope: 'all', showCompleted, closeTabOnComplete: true, showLastReply: true,
+      notifyOnReviewReady: false, hiddenWorkspaces: [] },
     counts: {
       review: cards.filter((item) => item.bucket === 'review').length,
       working: cards.filter((item) => item.bucket === 'working').length,

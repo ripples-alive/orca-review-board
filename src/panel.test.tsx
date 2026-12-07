@@ -74,6 +74,7 @@ function sampleSnapshot(showCompleted = false): BoardSnapshot {
     settings: {
       workspaceScope: 'all',
       showCompleted,
+      closeTabOnComplete: true,
       showLastReply: true,
       notifyOnReviewReady: false,
       hiddenWorkspaces: []
@@ -145,6 +146,28 @@ test('filters cards by workspace selection and shows Completed only when enabled
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.warnings, [])
   assert.deepEqual(panel.refusals, [])
+})
+
+test('the board settings switch writes the preference and reflects the worker snapshot', async () => {
+  const snap = sampleSnapshot()
+  let saved: boolean | undefined
+  const host = mockHost({ requests: {
+    'board.get': () => snap,
+    'board.setCloseTabOnComplete': ({ checked }) => {
+      saved = checked
+      return { ...snap, settings: { ...snap.settings, closeTabOnComplete: checked } }
+    }
+  } })
+  panel = await mount(panelModule, { host })
+  const toggle = { label: '确认完成时关闭标签' }
+  assert.equal(panel.find(toggle), null)
+  await panel.press({ label: '看板设置' })
+  assert.equal(panel.find(toggle)?.props.checked, true)
+  await panel.toggle(toggle)
+  assert.equal(saved, false)
+  assert.equal(panel.find(toggle)?.props.checked, false)
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
 })
 
 test('one optimistic card highlights before the RPC resolves, then failure returns the last confirmed focus', async () => {

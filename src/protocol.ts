@@ -108,6 +108,7 @@ export interface WorkspaceOption {
 export interface BoardSettingsView {
   workspaceScope: WorkspaceScopeSetting
   showCompleted: boolean
+  closeTabOnComplete: boolean
   showLastReply: boolean
   notifyOnReviewReady: boolean
   hiddenWorkspaces: string[]
@@ -147,6 +148,10 @@ declare module 'orca' {
   interface PluginRequests {
     'board.get': {
       input: { refresh?: boolean }
+      output: BoardSnapshot
+    }
+    'board.setCloseTabOnComplete': {
+      input: { checked: boolean }
       output: BoardSnapshot
     }
     'card.complete': {

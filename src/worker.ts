@@ -33,6 +33,7 @@ import {
 } from './state'
 
 const STORE_KEY = 'review-store-v1'
+const CLOSE_TAB_SETTING = 'closeTabOnComplete'
 const POLL_INTERVAL_MS = 15_000
 const DEBOUNCE_MS = 400
 
@@ -93,9 +94,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     return run
   }
 
-  async function readSettings(): Promise<BoardSettingsView & { seedExistingDoneOnFirstRun: boolean; closeTabOnComplete: boolean }> {
+  async function readSettings(): Promise<BoardSettingsView & { seedExistingDoneOnFirstRun: boolean }> {
     try {
-      const all = await orca.settings.get()
+      const [all, closeTabOnComplete] = await Promise.all([
+        orca.settings.get(), orca.storage.get(CLOSE_TAB_SETTING)
+      ])
       const scope: WorkspaceScopeSetting = all.workspaceScope === 'focused' ? 'focused' : 'all'
       return {
         workspaceScope: scope,
@@ -103,7 +106,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         showLastReply: all.showLastReply !== false,
         notifyOnReviewReady: all.notifyOnReviewReady === true,
         seedExistingDoneOnFirstRun: all.seedExistingDoneOnFirstRun !== false,
-        closeTabOnComplete: all.closeTabOnComplete !== false,
+        closeTabOnComplete: closeTabOnComplete !== false,
         hiddenWorkspaces: parseHiddenWorkspaces(all.hiddenWorkspaces)
       }
     } catch {
@@ -280,6 +283,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       settings: {
         workspaceScope: fullSettings.workspaceScope,
         showCompleted: fullSettings.showCompleted,
+        closeTabOnComplete: fullSettings.closeTabOnComplete,
         showLastReply: fullSettings.showLastReply,
         notifyOnReviewReady: fullSettings.notifyOnReviewReady,
         hiddenWorkspaces: fullSettings.hiddenWorkspaces
@@ -470,6 +474,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     return readSnapshot()
   })
 
+  orca.panels.handle('board.setCloseTabOnComplete', async ({ checked }) => serial(async () => {
+    if (typeof checked !== 'boolean') throw new Error('无法读取关闭标签设置')
+    await orca.storage.set(CLOSE_TAB_SETTING, checked)
+    return publish(await loadStore())
+  }))
+
   const closedNotice = '该对话标签已关闭，已自动确认完成'
 
   function recordClosedTab(store: PersistedReviewStore, session: LiveSession): PersistedReviewStore {
@@ -505,7 +515,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         return { ok: true, snapshot: await publish(next) }
       }
       if (session.botHome === true || isActive(session)) {
-        return { ok: true, message: session.botHome === true ? '已确认完成；保留 Bot 主聊天' : '已确认完成；保留正在运行的标签',
+        return { ok: true, message: session.botHome === true ? '已确认完成。保留 Bot 主聊天' : '已确认完成。保留正在运行的标签',
           snapshot: await publish(next) }
       }
       const activity = activityRevision

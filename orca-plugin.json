@@ -81,13 +81,6 @@
         "default": false
       },
       {
-        "key": "closeTabOnComplete",
-        "title": "确认完成时关闭标签",
-        "description": "确认完成时顺手关闭对应标签，自动保护 Bot 主聊天。",
-        "type": "boolean",
-        "default": true
-      },
-      {
         "key": "showLastReply",
         "title": "显示助手最后回复摘要",
         "description": "在「待我审查」卡片中直接展示助手最后一条回复的前几行，方便快速审查。",

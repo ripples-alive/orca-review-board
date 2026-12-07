@@ -22,6 +22,7 @@ import {
   set,
   Spinner,
   Stack,
+  Switch,
   Text,
   update,
   type OrcaNode,
@@ -44,6 +45,8 @@ const busyIds = atom<Record<string, boolean>>({})
 const expandedId = atom<string | null>('expandedReply', null, { persist: 'workspace' })
 const expandedChildren = atom<Record<string, boolean>>('expandedChildren', {}, { persist: 'workspace' })
 const showingWarnings = atom(false)
+const showingSettings = atom(false)
+const savingSettings = atom(false)
 const sendingReplyId = atom<string | null>(null)
 const pendingOpen = atom<{ id: string; requestId: string; baseRevision: number; workspaceKey?: string } | null>(null)
 let openSeq = 0
@@ -184,6 +187,17 @@ async function handleComplete(id: string): Promise<void> {
     showNotice({ tone: 'danger', text: `确认完成失败：${(err as Error).message}` })
   } finally {
     setBusy(id, false)
+  }
+}
+
+async function setCloseTabOnComplete(checked: boolean): Promise<void> {
+  set(savingSettings, true)
+  try {
+    applySnapshot(await plugin.request('board.setCloseTabOnComplete', { checked }))
+  } catch {
+    showNotice({ tone: 'danger', text: '关闭标签设置保存失败' })
+  } finally {
+    set(savingSettings, false)
   }
 }
 
@@ -529,6 +543,7 @@ export default function Panel() {
     settings: {
       workspaceScope: 'all',
       showCompleted: false,
+      closeTabOnComplete: true,
       showLastReply: true,
       notifyOnReviewReady: false,
       hiddenWorkspaces: []
@@ -598,6 +613,8 @@ export default function Panel() {
         {data.warnings?.length ? <IconButton icon="warning" label="同步提示" size="xs"
           tooltip={`${data.warnings.length} 条同步提示`} tone={data.unresolvedBlocked?.length ? 'danger' : 'warning'}
           variant="ghost" onPress={() => update(showingWarnings, (show) => !show)} /> : null}
+        <IconButton icon="settings" label="看板设置" size="xs" variant="ghost"
+          onPress={() => update(showingSettings, (show) => !show)} />
         <IconButton
           icon="refresh"
           label="刷新看板"
@@ -608,6 +625,14 @@ export default function Panel() {
         />
         </Row>
       </Row>
+
+      {read(showingSettings) ? (
+        <Stack gap="xs">
+          <Switch label="确认完成时关闭标签" checked={data.settings.closeTabOnComplete}
+            disabled={read(savingSettings)} onChange={setCloseTabOnComplete} />
+          <Text size="xs" muted>确认完成时顺手关闭对应标签，自动保护 Bot 主聊天。</Text>
+        </Stack>
+      ) : null}
 
       <Select
         label="筛选工作区"

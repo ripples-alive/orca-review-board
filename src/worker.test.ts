@@ -586,11 +586,16 @@ test('complete protects the Bot home and working tab and archives when closing f
         return 'other-workspace'
       }
     })
-    const host = mockHost({ settings: { seedExistingDoneOnFirstRun: false, closeTabOnComplete: enabled },
+    const host = mockHost({ settings: { seedExistingDoneOnFirstRun: false },
       results: { 'workspace.readContext': worktreeContext('dev') } })
     const worker = await mountWorker(workerModule, { host })
     try {
-      await worker.request('board.get', { refresh: true })
+      const start = await worker.request('board.get', { refresh: true })
+      assert.equal(start.settings.closeTabOnComplete, true)
+      if (!enabled) {
+        const saved = await worker.request('board.setCloseTabOnComplete', { checked: false })
+        assert.equal(saved.settings.closeTabOnComplete, false)
+      }
       for (const session of sessions) {
         const response = await worker.request('card.complete', { id: session.id })
         assert.equal(response.ok, true)
@@ -598,7 +603,9 @@ test('complete protects the Bot home and working tab and archives when closing f
         if (enabled && session.id === 'other') assert.match(response.message ?? '', /其他工作区/)
         if (enabled && session.id === 'failure') assert.match(response.message ?? '', /未能核实/)
       }
-      assert.equal((await worker.request('board.get', { refresh: true })).counts.done, 4)
+      const refreshed = await worker.request('board.get', { refresh: true })
+      assert.equal(refreshed.counts.done, 4)
+      assert.equal(refreshed.settings.closeTabOnComplete, enabled)
       assert.deepEqual(closed, enabled ? ['other', 'failure'] : [])
       assert.deepEqual(host.callsOf('workspace.open'), [])
     } finally {
