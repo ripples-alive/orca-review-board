@@ -36,6 +36,7 @@ import {
 const CLOSE_TAB_SETTING = 'closeTabOnComplete'
 const POLL_INTERVAL_MS = 15_000
 const DEBOUNCE_MS = 400
+const ACCESS_REFRESH_INTERVAL_MS = 2000
 
 let injectedAdapter: OrcaCliAdapter | null = null
 let activeStop: (() => void) | null = null
@@ -77,6 +78,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
   let lastError: string | null = null
   let refreshedAt = 0
+  let lastSnapshot: BoardSnapshot | null = null
+  let lastPanelSnapshot: BoardSnapshot | null = null
+  let initialSnapshot: Promise<BoardSnapshot> | undefined
+  let nextAccessRefreshAt = 0
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let refreshInFlight: Promise<BoardSnapshot> | undefined
@@ -314,16 +319,26 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  function postSnapshot(snapshot: BoardSnapshot): BoardSnapshot {
-    const payload = snapshotForPanel(snapshot)
-    if (!disposed) orca.panels.post('board.changed', payload)
-    return payload
+  function cacheSnapshot(snapshot: BoardSnapshot, broadcast = true): BoardSnapshot {
+    if (lastPanelSnapshot && (snapshot.revision ?? 0) <= (lastPanelSnapshot.revision ?? 0)) {
+      return lastPanelSnapshot
+    }
+    const previous = lastSnapshot
+    lastSnapshot = snapshot
+    lastPanelSnapshot = snapshotForPanel(snapshot)
+    const content = ({ revision, refreshedAt, ...view }: BoardSnapshot) => JSON.stringify(view)
+    if (broadcast && !disposed && (!previous ||
+      (previous.refreshedAt === 0 && snapshot.refreshedAt > 0) || content(snapshot) !== content(previous))) {
+      orca.panels.post('board.changed', lastPanelSnapshot)
+    }
+    return lastPanelSnapshot
   }
 
   async function publish(store: PersistedReviewStore): Promise<BoardSnapshot> {
     const snapshot = await buildSnapshot(store)
+    const payload = cacheSnapshot(snapshot)
     await updateStatusBar(snapshot.counts)
-    return postSnapshot(snapshot)
+    return payload
   }
 
   async function collectCatalog(): Promise<{
@@ -377,7 +392,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const prevStore = await loadStore()
     if (!result) {
       if (refreshedAt === 0) graph = restoreGraph(prevStore, [], [], Date.now(), false)
-      return postSnapshot(await buildSnapshot(prevStore))
+      return cacheSnapshot(await buildSnapshot(prevStore))
     }
     catalog = result.scan
     lastError = null
@@ -446,20 +461,21 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
-    const snapshot = await buildSnapshot(saved)
-    await updateStatusBar(snapshot.counts)
-    return postSnapshot(snapshot)
+    return publish(saved)
   }
 
   function refresh(): Promise<BoardSnapshot> {
     if (refreshInFlight) return refreshInFlight
-    refreshInFlight = collectCatalog().then((result) => serial(() => commitRefresh(result))).finally(() => {
-      refreshInFlight = undefined
-      if (refreshPending && !disposed) {
-        refreshPending = false
-        void refresh().catch(reportBackgroundError)
-      }
-    })
+    refreshInFlight = Promise.all([collectCatalog(), readHostFocus(true)])
+      .then(([result]) => serial(() => commitRefresh(result)))
+      .finally(() => {
+        nextAccessRefreshAt = performance.now() + ACCESS_REFRESH_INTERVAL_MS
+        refreshInFlight = undefined
+        if (refreshPending && !disposed) {
+          refreshPending = false
+          void refresh().catch(reportBackgroundError)
+        }
+      })
     return refreshInFlight
   }
 
@@ -482,14 +498,34 @@ export default function activate(orca: OrcaWorkerApi): void {
     }, DEBOUNCE_MS)
   }
 
-  orca.panels.handle('board.get', async (input) => {
-    if (input?.refresh && navigationFocus) {
+  function refreshOnAccess(): void {
+    if (!refreshInFlight && performance.now() >= nextAccessRefreshAt) enqueueCoalescedRefresh()
+  }
+
+  function getCachedBoard(): BoardSnapshot | Promise<BoardSnapshot> {
+    if (lastPanelSnapshot) {
+      refreshOnAccess()
+      return lastPanelSnapshot
+    }
+    initialSnapshot ??= serial(async () => {
+      if (lastPanelSnapshot) return lastPanelSnapshot
+      const store = await loadStore()
+      graph = restoreGraph(store, [], [], Date.now(), false)
+      return cacheSnapshot(await buildSnapshot(store), false)
+    }).then((snapshot) => {
+      refreshOnAccess()
+      return snapshot
+    }).finally(() => { initialSnapshot = undefined })
+    return initialSnapshot
+  }
+
+  orca.panels.handle('board.get', (input) => {
+    if (!input?.refresh) return getCachedBoard()
+    if (navigationFocus) {
       navigationFocus = false
       focusedId = null
     }
-    await readHostFocus(true)
-    if (input?.refresh || refreshedAt === 0) return refresh()
-    return snapshotForPanel(await readSnapshot())
+    return refresh()
   })
 
   orca.panels.handle('board.readPart', ({ revision, index }) => boardParts.get(revision)?.[index] ?? null)
@@ -642,7 +678,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         const snap = await readSnapshot()
         if (!stillCurrent()) return superseded()
         if (snap.focus?.focusedSessionId !== id) return result('unverified', 'Orca 未确认 Bot 支线标签获得焦点', snap)
-        return { kind: 'focused', ok: true, requestId, focus: snap.focus, snapshot: postSnapshot(snap) }
+        return { kind: 'focused', ok: true, requestId, focus: snap.focus, snapshot: cacheSnapshot(snap) }
       }
       const activity = activityRevision
       const location = await cli.getSessionLocation(session)
@@ -734,7 +770,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!confirmed || snap.focus?.focusedSessionId !== id) {
         return result(workspaceOnly ? 'workspace-only' : 'unverified', message, snap)
       }
-      return { kind: 'focused', ok: true, requestId, focus: snap.focus, snapshot: postSnapshot(snap) }
+      return { kind: 'focused', ok: true, requestId, focus: snap.focus, snapshot: cacheSnapshot(snap) }
     }
     const queued = navigation.then(open).catch((error) => {
       orca.log(`打开原生会话失败：${String(error)}`)
@@ -785,21 +821,20 @@ export default function activate(orca: OrcaWorkerApi): void {
   const subWs = orca.events.on('workspace.changed', (event) => {
     focusEvent += 1
     applyHostContext(event.context)
-    if (refreshedAt > 0) {
-      void buildSnapshotFromStorage().catch(reportBackgroundError)
+    if (lastSnapshot) {
+      const focus = focusFor(lastSnapshot.cards, lastSnapshot.unresolvedBlocked ?? [])
+      if (focus !== lastSnapshot.focus) {
+        cacheSnapshot({ ...lastSnapshot, revision: ++revision, focus, focusedWorkspace: workspaceName })
+      }
     }
   })
-
-  async function buildSnapshotFromStorage(): Promise<void> {
-    postSnapshot(await readSnapshot())
-  }
 
   const subSettings = orca.settings.onDidChange(() => {
     void serial(async () => publish(await loadStore()))
   })
 
   if (!isTestAdapter) {
-    enqueueCoalescedRefresh()
+    void Promise.resolve(getCachedBoard()).catch(reportBackgroundError)
     pollTimer = setInterval(() => {
       enqueueCoalescedRefresh()
     }, POLL_INTERVAL_MS)

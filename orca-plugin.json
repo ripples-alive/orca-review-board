@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "review-board",
   "name": "对话审查看板",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "在「待我审查」中集中查看助手的回复。支持快捷回复、确认完成、关闭标签后自动归档、按工作区筛选和底栏提醒。",
   "license": "MIT",
   "repository": "https://github.com/ripples-alive/orca-review-board",

@@ -5,6 +5,75 @@ import * as panelModule from './panel'
 let panel: TestPanel | undefined
 afterEach(() => panel?.unmount())
 
+function deferred<T>() {
+  let resolve = (_value: T): void => {}
+  const promise = new Promise<T>((done) => { resolve = done })
+  return { promise, resolve }
+}
+
+test('setup renders the cached board while the background refresh is pending', async () => {
+  const cached = { ...sampleSnapshot(), revision: 1, refreshedAt: 0 }
+  cached.cards[0].unavailable = true
+  const fresh = { ...sampleSnapshot(), revision: 2 }
+  fresh.cards[0].title = '后台同步后的会话'
+  const refresh = deferred<BoardSnapshot>()
+  let detailReads = 0
+  panel = await mount(panelModule, {
+    persisted: { workspace: { expandedReply: cached.cards[0].id, expandedReplyAt: cached.cards[0].updatedAt } },
+    host: mockHost({ requests: {
+      'board.get': (input) => {
+        assert.deepEqual(input, { refresh: false })
+        return cached
+      },
+      'card.detail': () => {
+        detailReads += 1
+        return { ok: true, text: '最新完整回复' }
+      }
+    } })
+  })
+  const push = refresh.promise.then((snapshot) => panel?.post('board.changed', snapshot))
+  assert.ok(panel.find({ text: cached.cards[0].title }))
+  assert.equal(panel.find({ type: 'Spinner' }), null)
+  assert.equal(detailReads, 0)
+  refresh.resolve(fresh)
+  await push
+  assert.ok(panel.find({ text: fresh.cards[0].title }))
+  assert.ok(panel.find({ text: '最新完整回复' }))
+  assert.equal(detailReads, 1)
+})
+
+test('manual refresh retains the cards and disables the button until the new board arrives', async () => {
+  const cached = { ...sampleSnapshot(), revision: 1 }
+  const fresh = { ...sampleSnapshot(), revision: 2 }
+  fresh.cards[0].title = '手动刷新后的会话'
+  const requested = deferred<void>()
+  let requests = 0
+  const refresh = deferred<BoardSnapshot>()
+  panel = await mount(panelModule, { host: mockHost({ requests: {
+    'board.get': (input) => {
+      if (++requests === 1) return cached
+      assert.deepEqual(input, { refresh: true })
+      requested.resolve()
+      return refresh.promise
+    }
+  } }) })
+  const press = panel.press({ label: '刷新看板' })
+  try {
+    await requested.promise
+    for (let i = 0; i < 20 && !panel.find({ label: '刷新看板' })?.props.disabled; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    assert.ok(panel.find({ text: cached.cards[0].title }))
+    assert.equal(panel.find({ type: 'Spinner' }), null)
+    assert.equal(panel.find({ label: '刷新看板' })?.props.disabled, true)
+  } finally {
+    refresh.resolve(fresh)
+    await press
+  }
+  assert.ok(panel.find({ text: fresh.cards[0].title }))
+  assert.equal(panel.find({ label: '刷新看板' })?.props.disabled, false)
+})
+
 test('a bounded board push retrieves the whole snapshot before updating cards', async () => {
   const initial = { ...sampleSnapshot(), revision: 1 }
   const next = { ...sampleSnapshot(), revision: 2 }

@@ -228,6 +228,92 @@ function worktreeContext(workspaceId: string) {
   return { workspaceId, displayName: workspaceId, branch: '', terminals: [] }
 }
 
+function deferred<T>() {
+  let resolve = (_value: T): void => {}
+  const promise = new Promise<T>((done) => { resolve = done })
+  return { promise, resolve }
+}
+
+test('a warm board returns within 50 ms while a two-second manual refresh is scanning', async () => {
+  const source = { list: [running('cached', 'alpha')] }
+  const cli = makeMockCli(source)
+  const scan = cli.scan
+  const started = deferred<void>()
+  let scans = 0
+  cli.scan = async () => {
+    if (++scans === 2) {
+      started.resolve()
+      await new Promise((resolve) => setTimeout(resolve, 2000))
+    }
+    return scan()
+  }
+  workerModule.__setCliAdapterForTests(cli)
+  const host = mockHost({ results: { 'workspace.readContext': worktreeContext('alpha') } })
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    const initial = await worker.request('board.get', { refresh: true })
+    source.list = [running('updated', 'alpha')]
+    const refreshing = worker.request('board.get', { refresh: true })
+    await started.promise
+    const focusReads = host.callsOf('workspace.readContext').length
+    const start = performance.now()
+    const cached = await worker.request('board.get', { refresh: false })
+    const elapsed = performance.now() - start
+    assert.ok(elapsed < 50, `Cached board took ${elapsed.toFixed(1)} ms`)
+    assert.equal(cached.revision, initial.revision)
+    assert.equal(cached.cards[0].id, 'cached')
+    assert.equal(host.callsOf('workspace.readContext').length, focusReads)
+    assert.ok((await refreshing).cards.some((card: BoardSnapshot['cards'][number]) => card.id === 'updated'))
+    assert.equal(scans, 2)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a cold board restores persisted cards while its first catalog scan is still blocked', async () => {
+  const source = { list: [running('persisted', 'alpha')] }
+  const cli = makeMockCli(source)
+  workerModule.__setCliAdapterForTests(cli)
+  const host = mockHost()
+  const previous = await mountWorker(workerModule, { host })
+  await previous.request('board.get', { refresh: true })
+  await previous.deactivate()
+
+  const started = deferred<void>()
+  const release = deferred<void>()
+  const scan = cli.scan
+  source.list = [running('fresh', 'alpha')]
+  cli.scan = async () => {
+    started.resolve()
+    await release.promise
+    return scan()
+  }
+  const worker = await mountWorker(workerModule, { host })
+  let timeout: ReturnType<typeof setTimeout> | undefined
+  try {
+    const initial = await Promise.race([
+      worker.request('board.get', { refresh: false }),
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error('Cold board waited for the catalog')), 500)
+      })
+    ])
+    await started.promise
+    assert.equal(initial.refreshedAt, 0)
+    assert.equal(initial.cards[0].id, 'persisted')
+    assert.equal(initial.cards[0].unavailable, true)
+    assert.equal(worker.posts.length, 0)
+    const refreshing = worker.request('board.get', { refresh: true })
+    release.resolve()
+    const fresh = await refreshing
+    assert.ok(fresh.cards.some((card: BoardSnapshot['cards'][number]) => card.id === 'fresh'))
+    assert.ok(worker.posts.some(({ event }) => event === 'board.changed'))
+  } finally {
+    clearTimeout(timeout)
+    release.resolve()
+    await worker.deactivate()
+  }
+})
+
 test('workspace changes transfer a singleton highlight and turn it off in a crowded worktree', async () => {
   const sessions = [running('one', 'alpha'), running('two', 'beta'), running('three', 'beta'), running('four', 'gamma')]
   const host = mockHost({ results: { 'workspace.readContext': worktreeContext('alpha') } })

@@ -649,12 +649,14 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
 
   return {
     async scan(previous = []): Promise<SessionCatalog> {
-      const [agents, ps, initialInbox, workerPages, runPages] = await Promise.all([
-        run(['agent', 'list', '--json']),
-        run(['worktree', 'ps', '--limit', '10000', '--json']),
+      const orchestration = Promise.all([
         run(['orchestration', 'inbox', '--limit', '1000', '--full', '--json']),
         readPaged('worker-list', 'workers'),
         readPaged('run-list', 'runs')
+      ]).then((result) => ({ result }), (error: unknown) => ({ error }))
+      const [agents, ps] = await Promise.all([
+        run(['agent', 'list', '--json']),
+        run(['worktree', 'ps', '--limit', '10000', '--json'])
       ])
       const agentResult = row(agents.result)
       const psResult = row(ps.result)
@@ -662,41 +664,6 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
         catalogComplete = false
         throw new Error('读取 Orca 会话列表失败，已保留上次状态')
       }
-      let inbox = initialInbox
-      const inboxLimit = inbox.ok ? 1000 : 100
-      if (!inbox.ok) inbox = await run(['orchestration', 'inbox', '--limit', '100', '--full', '--json'])
-      const inboxResult = row(inbox.result)
-      const statuses = new Map<Source, Coverage>([
-        ['agents', coverageOf(agentResult)],
-        ['worktrees', ps.ok && Array.isArray(psResult.worktrees) ? coverageOf(psResult) : 'unavailable'],
-        ['workers', workerPages.coverage],
-        ['runs', runPages.coverage],
-        ['inbox', inbox.ok && Array.isArray(inboxResult.messages)
-          ? coverageOf(inboxResult, inboxLimit < 1000 || rows(inboxResult.messages).length >= inboxLimit)
-          : 'unavailable']
-      ])
-      const warnings = [...statuses].flatMap(([source, status]) =>
-        status === 'complete' ? [] : [`${{ agents: '会话', worktrees: '工作区', workers: '编排工作者', runs: '编排运行', inbox: '编排消息' }[source]}覆盖不全`])
-      const coverage = new Map<string, Map<Source, Coverage>>()
-      for (const [source, facts] of [['agents', agentResult], ['worktrees', psResult]] as const) {
-        const scope = row(facts.hostScope)
-        const ids = Array.isArray(scope.hostIds) ? scope.hostIds.map(str).filter(Boolean) : ['local']
-        const omitted = Array.isArray(scope.omittedHostIds) ? scope.omittedHostIds.map(str).filter(Boolean) : []
-        for (const [host, status] of [
-          ...ids.map((id) => [id, statuses.get(source) ?? 'unavailable'] as const),
-          ...omitted.map((id) => [id, 'unavailable'] as const)
-        ]) {
-          const known = coverage.get(host) ?? new Map<Source, Coverage>()
-          known.set(source, status)
-          coverage.set(host, known)
-        }
-      }
-      const notObserved = [...coverage].filter(([, sources]) =>
-        sources.get('agents') === 'unavailable' || sources.get('worktrees') === 'unavailable').length
-      if (notObserved) warnings.push(`${notObserved} 个主机的会话或工作区未被本次同步覆盖`)
-      const local = coverage.get('local') ?? new Map<Source, Coverage>()
-      for (const [source, status] of statuses) if (source !== 'agents' && source !== 'worktrees') local.set(source, status)
-      coverage.set('local', local)
       const worktrees = rows(psResult.worktrees)
       const workspaceRows = new Map<string, JsonRow>()
       const agentsById = new Map<string, { worker: JsonRow; worktree: JsonRow }[]>()
@@ -796,6 +763,44 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
           session.title = title && !/^\(untitled\)$/i.test(title) && !(chat.home === true && title === 'Home') ? title : bot
         }))
       }
+      const orchestrationResult = await orchestration
+      if ('error' in orchestrationResult) throw orchestrationResult.error
+      const [initialInbox, workerPages, runPages] = orchestrationResult.result
+      let inbox = initialInbox
+      const inboxLimit = inbox.ok ? 1000 : 100
+      if (!inbox.ok) inbox = await run(['orchestration', 'inbox', '--limit', '100', '--full', '--json'])
+      const inboxResult = row(inbox.result)
+      const statuses = new Map<Source, Coverage>([
+        ['agents', coverageOf(agentResult)],
+        ['worktrees', ps.ok && Array.isArray(psResult.worktrees) ? coverageOf(psResult) : 'unavailable'],
+        ['workers', workerPages.coverage],
+        ['runs', runPages.coverage],
+        ['inbox', inbox.ok && Array.isArray(inboxResult.messages)
+          ? coverageOf(inboxResult, inboxLimit < 1000 || rows(inboxResult.messages).length >= inboxLimit)
+          : 'unavailable']
+      ])
+      const warnings = [...statuses].flatMap(([source, status]) =>
+        status === 'complete' ? [] : [`${{ agents: '会话', worktrees: '工作区', workers: '编排工作者', runs: '编排运行', inbox: '编排消息' }[source]}覆盖不全`])
+      const coverage = new Map<string, Map<Source, Coverage>>()
+      for (const [source, facts] of [['agents', agentResult], ['worktrees', psResult]] as const) {
+        const scope = row(facts.hostScope)
+        const ids = Array.isArray(scope.hostIds) ? scope.hostIds.map(str).filter(Boolean) : ['local']
+        const omitted = Array.isArray(scope.omittedHostIds) ? scope.omittedHostIds.map(str).filter(Boolean) : []
+        for (const [host, status] of [
+          ...ids.map((id) => [id, statuses.get(source) ?? 'unavailable'] as const),
+          ...omitted.map((id) => [id, 'unavailable'] as const)
+        ]) {
+          const known = coverage.get(host) ?? new Map<Source, Coverage>()
+          known.set(source, status)
+          coverage.set(host, known)
+        }
+      }
+      const notObserved = [...coverage].filter(([, sources]) =>
+        sources.get('agents') === 'unavailable' || sources.get('worktrees') === 'unavailable').length
+      if (notObserved) warnings.push(`${notObserved} 个主机的会话或工作区未被本次同步覆盖`)
+      const local = coverage.get('local') ?? new Map<Source, Coverage>()
+      for (const [source, status] of statuses) if (source !== 'agents' && source !== 'worktrees') local.set(source, status)
+      coverage.set('local', local)
       const ownersById = new Map<string, WorkerOwner[]>()
       const owners = workerOwners(workerPages.data)
       for (const owner of owners) {
@@ -1111,7 +1116,14 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
         const count = Math.min(pending.length, 24)
         const selected = Array.from({ length: count }, (_, index) => pending[(probeOffset + index) % pending.length])
         probeOffset = (probeOffset + count) % pending.length
-        for (let i = 0; i < selected.length; i += 4) await Promise.all(selected.slice(i, i + 4).map((probe) => probe()))
+        let next = 0
+        await Promise.all(Array.from({ length: Math.min(6, selected.length) }, async () => {
+          while (next < selected.length) {
+            const probe = selected[next]
+            next += 1
+            await probe()
+          }
+        }))
       }
 
       for (const s of sessions.values()) {

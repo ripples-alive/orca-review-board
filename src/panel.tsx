@@ -34,7 +34,7 @@ const ALL_WORKSPACES = '__all__'
 const FOCUSED_WORKSPACE = '__focused__'
 
 const board = atom<BoardSnapshot | null>(null)
-const loading = atom<boolean>(true)
+const refreshing = atom<boolean>(false)
 const workspaceFilter = atom<string>('workspaceFilter', ALL_WORKSPACES, { persist: 'plugin' })
 const lastSettingsScope = atom<WorkspaceScopeSetting | null>('lastSettingsScope', null, { persist: 'plugin' })
 type Notice = { tone: 'success' | 'warning' | 'danger' | 'neutral'; text: string }
@@ -141,7 +141,7 @@ function reconcileTransientUi(snap: BoardSnapshot): void {
     }
   }
   const expId = read(expandedId)
-  if (expId) {
+  if (expId && snap.refreshedAt > 0) {
     const card = snap.cards.find((c) => c.id === expId)
     if (!card || card.unavailable || card.bucket !== 'review' || (card.updatedAt > 0 && card.updatedAt !== read(expandedUpdatedAt))) {
       set(expandedId, null)
@@ -178,22 +178,32 @@ async function applySnapshot(snap: BoardSnapshot): Promise<void> {
     }
   }
   if (panelSignal?.aborted) return
-  if ((snap.revision ?? 0) < (read(board)?.revision ?? 0)) return
+  const previous = read(board)
+  if ((snap.revision ?? 0) < (previous?.revision ?? 0)) return
   reconcileTransientUi(snap)
   set(board, snap)
   syncScopeSetting(snap)
-  set(loading, false)
+  if (snap.refreshedAt > 0 && !previous?.refreshedAt) {
+    const card = snap.cards.find((item) => item.id === read(expandedId))
+    if (card) void showDetail(card)
+  }
 }
 
 async function fetchBoard(refresh: boolean): Promise<void> {
-  if (!read(board)) set(loading, true)
+  const signal = panelSignal
+  if (refresh) {
+    if (read(refreshing)) return
+    set(refreshing, true)
+  }
   try {
     const snap = await plugin.request('board.get', { refresh })
+    if (signal?.aborted) return
     await applySnapshot(snap)
-    if (refresh) showNotice(null)
+    if (refresh && !signal?.aborted) showNotice(null)
   } catch (err) {
-    showNotice({ tone: 'danger', text: `刷新失败：${(err as Error).message}` })
-    set(loading, false)
+    if (!signal?.aborted) showNotice({ tone: 'danger', text: `刷新失败：${(err as Error).message}` })
+  } finally {
+    if (refresh && !signal?.aborted) set(refreshing, false)
   }
 }
 
@@ -350,12 +360,12 @@ export function setup(ctx: PanelContext): void {
       })
     })
   )
-  void fetchBoard(true).then(() => {
-    const card = read(board)?.cards.find((item) => item.id === read(expandedId))
-    if (card && !ctx.signal.aborted) void showDetail(card)
-  })
+  void fetchBoard(false)
   ctx.signal.addEventListener('abort', () => {
-    if (panelSignal === ctx.signal) showNotice(null)
+    if (panelSignal === ctx.signal) {
+      showNotice(null)
+      set(refreshing, false)
+    }
   }, { once: true })
 }
 
@@ -550,17 +560,14 @@ function RootCardView({ card, showLastReply, activeId, workspaceAligned = false 
 
 export default function Panel() {
   const snap = read(board)
-  const isLoading = read(loading)
+  const isRefreshing = read(refreshing)
   const selectedWs = read(workspaceFilter)
   const msg = read(notice)
 
-  if (isLoading && !snap) {
+  if (!snap && !msg) {
     return (
       <Stack gap="md">
-        <Row gap="sm" align="center">
-          <Spinner label="加载审查看板" />
-          <Text muted>正在同步各工作区对话...</Text>
-        </Row>
+        <Heading level={2}>审查看板</Heading>
       </Stack>
     )
   }
@@ -647,7 +654,8 @@ export default function Panel() {
         <IconButton
           icon="refresh"
           label="刷新看板"
-          tooltip="立即重新同步对话状态"
+          tooltip={isRefreshing ? '正在同步对话状态' : '立即重新同步对话状态'}
+          disabled={isRefreshing}
           size="xs"
           variant="ghost"
           onPress={() => fetchBoard(true)}
