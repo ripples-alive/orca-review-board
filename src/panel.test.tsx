@@ -151,9 +151,12 @@ test('filters cards by workspace selection and shows Completed only when enabled
 test('the board settings switch writes the preference and reflects the worker snapshot', async () => {
   const snap = sampleSnapshot()
   let saved: boolean | undefined
+  let attempts = 0
   const host = mockHost({ requests: {
     'board.get': () => snap,
     'board.setCloseTabOnComplete': ({ checked }) => {
+      attempts += 1
+      if (attempts === 1) throw new Error('storage temporarily unavailable')
       saved = checked
       return { ...snap, settings: { ...snap.settings, closeTabOnComplete: checked } }
     }
@@ -164,8 +167,12 @@ test('the board settings switch writes the preference and reflects the worker sn
   await panel.press({ label: '看板设置' })
   assert.equal(panel.find(toggle)?.props.checked, true)
   await panel.toggle(toggle)
+  assert.ok(panel.find({ text: '关闭标签设置保存失败' }))
+  assert.equal(panel.find(toggle)?.props.checked, true)
+  await panel.toggle(toggle)
   assert.equal(saved, false)
   assert.equal(panel.find(toggle)?.props.checked, false)
+  assert.equal(panel.find({ text: '关闭标签设置保存失败' }), null)
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.warnings, [])
 })

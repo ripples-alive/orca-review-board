@@ -372,8 +372,8 @@ test('a late terminal response cannot overwrite a newer navigation or block repl
   }
 })
 
-test('a missing working root stays working during incomplete coverage, and exact closure archives without a new review', async () => {
-  const source = { list: [running('root', 'dev')] }
+test('a missing settled root waits for exact closure and archives without a new review', async () => {
+  const source = { list: [running('root', 'dev', { rawState: 'done', lastAssistantMessage: 'ready' })] }
   const base = makeMockCli(source)
   let complete = false
   let checked = 0
@@ -387,14 +387,14 @@ test('a missing working root stays working during incomplete coverage, and exact
       return 'closed'
     }
   })
-  const host = mockHost()
+  const host = mockHost({ settings: { seedExistingDoneOnFirstRun: false } })
   const worker = await mountWorker(workerModule, { host })
   try {
     await worker.request('board.get', { refresh: true })
     source.list = []
     const absent = await worker.request('board.get', { refresh: true })
     assert.equal(absent.cards[0].unavailable, true)
-    assert.equal(absent.cards[0].bucket, 'working')
+    assert.equal(absent.cards[0].bucket, 'review')
     assert.equal(checked, 0)
     complete = true
     const closed = await worker.request('board.get', { refresh: true })
@@ -407,8 +407,33 @@ test('a missing working root stays working during incomplete coverage, and exact
   }
 })
 
+test('missing Bot home, Bot side outside its workspace, and running sessions skip generic close detection', async () => {
+  const source = { list: [
+    running('bot-home', 'bot-wt', { botName: 'assistant', botHome: true }),
+    running('bot-side', 'bot-wt', { botName: 'assistant', botHome: false, rawState: 'done', lastAssistantMessage: 'ready' }),
+    running('running', 'dev')
+  ] }
+  const base = makeMockCli(source)
+  const checks: string[] = []
+  workerModule.__setCliAdapterForTests({
+    ...base,
+    async scan() { return { ...await base.scan(), activeWorktreeId: 'dev', canCheckClosure: () => true } },
+    async getSessionLocation(session) { checks.push(session.id); return 'closed' }
+  })
+  const worker = await mountWorker(workerModule, { host: mockHost({ settings: { seedExistingDoneOnFirstRun: false } }) })
+  try {
+    await worker.request('board.get', { refresh: true })
+    source.list = []
+    const missing = await worker.request('board.get', { refresh: true })
+    assert.deepEqual(missing.counts, { review: 1, working: 2, done: 0 })
+    assert.deepEqual(checks, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
 test('a status event from a quickly reopened pane invalidates an in-flight close observation', async () => {
-  const source = { list: [running('reopen-race', 'dev')] }
+  const source = { list: [running('reopen-race', 'dev', { rawState: 'done', lastAssistantMessage: 'ready' })] }
   const base = makeMockCli(source)
   let entered: (() => void) | undefined
   let delivered: (() => void) | undefined
@@ -423,7 +448,7 @@ test('a status event from a quickly reopened pane invalidates an in-flight close
       return 'closed'
     }
   })
-  const worker = await mountWorker(workerModule, { host: mockHost() })
+  const worker = await mountWorker(workerModule, { host: mockHost({ settings: { seedExistingDoneOnFirstRun: false } }) })
   try {
     await worker.request('board.get', { refresh: true })
     source.list = []
@@ -436,7 +461,7 @@ test('a status event from a quickly reopened pane invalidates an in-flight close
     delivered?.()
     const result = await pending
     assert.equal(result.counts.done, 0)
-    assert.equal(result.counts.working, 1)
+    assert.equal(result.counts.review, 1)
     assert.equal((await worker.request('board.get', { refresh: true })).cards[0].unavailable, false)
     assert.deepEqual(worker.refusals, [])
   } finally {

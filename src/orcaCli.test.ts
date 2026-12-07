@@ -191,7 +191,11 @@ test('agent show only verifies an exact ID and location, and a sleeping session 
   value = { orcaSessionId: child, places: [], sleeping: true }
   assert.equal(await adapter.getSessionLocation(target()), 'unknown')
   value = { orcaSessionId: child, places: [] }
-  assert.equal(await adapter.getSessionLocation(target()), 'closed')
+  assert.equal(await adapter.getSessionLocation(target({ rawState: 'done' })), 'closed')
+  for (const session of [target(), target({ botHome: true, rawState: 'done' }),
+    target({ botName: 'assistant', botHome: false, rawState: 'done' })]) {
+    assert.equal(await adapter.getSessionLocation(session), 'unknown')
+  }
   value = { orcaSessionId: child, places: [{ paneKey: childPane, worktreeId: 'wt-1' }] }
   assert.equal(await adapter.getSessionLocation(target()), 'located')
 })
@@ -515,11 +519,11 @@ const sideTab = '      11 sortable Review task, 支线聊天：与此 bot 讨论
 const gitTab = '      11 sortable Review task 关闭选项卡 Review task'
 const newTab = '    12 pop up button 新标签页'
 
-function tabFixture(bot = true) {
-  const session = target({ rawState: 'done', ...(bot ? { botName: 'assistant', botHome: false, repo: 'Bots' } : {}) })
+function tabFixture(bot = true, title = 'Review task') {
+  const session = target({ title, rawState: 'done', ...(bot ? { botName: 'assistant', botHome: false, repo: 'Bots' } : {}) })
   const window = { id: windowId, isMinimized: false, isOffscreen: false }
   const fixture = {
-    lines: bot ? [homeTab, sideTab, newTab] : [gitTab, newTab],
+    lines: bot ? [homeTab, sideTab.replace('Review task', title), newTab] : [gitTab, newTab],
     windows: [window],
     active: 'wt-1',
     truncated: false,
@@ -528,7 +532,8 @@ function tabFixture(bot = true) {
     place: agent(child, { state: 'done', title: session.title }),
     calls: [] as string[][],
     clickOk: true,
-    confirmFocus: true
+    confirmFocus: true,
+    wakeOnTabRead: false
   }
   function snapshot(lines: string[], focusedElementId?: number) {
     return { window, treeText: ['  9 container', ...lines].join('\n'), focusedElementId,
@@ -544,7 +549,9 @@ function tabFixture(bot = true) {
         assert.ok(!args.includes('open'))
         return found({ chats: fixture.directory })
       case 'computer list-windows': return found({ windows: fixture.windows })
-      case 'computer get-app-state': return found({ snapshot: snapshot(fixture.lines) })
+      case 'computer get-app-state':
+        if (fixture.wakeOnTabRead) fixture.place = { ...fixture.place, state: 'working' }
+        return found({ snapshot: snapshot(fixture.lines) })
       case 'computer click':
         assert.ok(args.includes('11'))
         assert.ok(args.includes(String(windowId)))
@@ -600,6 +607,44 @@ test('Bot side open only activates the existing target, while closed and ambiguo
   assert.equal(fixture.calls.filter((args) => args.includes('open') || argsKey(args) === 'computer click').length, 0)
 })
 
+test('literal ellipsis titles match the exact Bot ID for lookup, focus and close', async () => {
+  const openTitle = 'WireGuard profile for DefGuard…'
+  const absentTitle = 'Review generated workspaces…'
+  const { fixture, session, adapter } = tabFixture(true, openTitle)
+  const absent = target({ ...session, id: formatSessionRef(other), title: absentTitle })
+  fixture.directory.push({ id: other, home: false, closed: false, title: absentTitle })
+  assert.deepEqual([...await adapter.readBotTabStates([session, absent])], [[session.id, 'open'], [absent.id, 'closed']])
+  assert.equal(await adapter.selectBotSideChat(absent, () => true), 'closed')
+  assert.equal(await adapter.selectBotSideChat(session, () => true), 'focused')
+  fixture.after = [homeTab, newTab]
+  assert.equal(await adapter.closeSessionTab(session, () => true), 'closed')
+  fixture.directory[1].title = openTitle.replace('…', ' migration')
+  assert.equal((await adapter.readBotTabStates([session])).size, 0)
+  fixture.lines = [homeTab, newTab]
+  assert.equal((await adapter.readBotTabStates([session])).size, 0)
+  fixture.directory[1].title = openTitle
+  assert.equal((await adapter.readBotTabStates([session])).size, 0)
+})
+
+test('a real Bot role suffix controls the anchor even when the side title contains Home text', async () => {
+  const title = `Project, ${homeTab.split(', ')[1]}`
+  const { fixture, session, adapter } = tabFixture(true, title)
+  assert.equal((await adapter.readBotTabStates([session])).get(session.id), 'open')
+  fixture.lines.shift()
+  assert.equal((await adapter.readBotTabStates([session])).size, 0)
+})
+
+test('Chat closure checks idle status after taking the tab snapshot', async () => {
+  for (const bot of [true, false]) {
+    const { fixture, session, adapter } = tabFixture(bot)
+    await adapter.scan()
+    fixture.after = [homeTab, newTab]
+    fixture.wakeOnTabRead = true
+    assert.equal(await adapter.closeSessionTab(session, () => true), 'unknown')
+    assert.equal(fixture.calls.some((args) => argsKey(args) === 'computer click'), false)
+  }
+})
+
 test('chat closure uses the exact sortable middle click and reads back the remaining tabs', async () => {
   for (const bot of [true, false]) {
     const { fixture, session, adapter } = tabFixture(bot)
@@ -630,13 +675,17 @@ test('terminal closure must match the connected pane and verify the official clo
   const place = agent(child, { state: 'done', paneKey: session.paneKey })
   let matches = true
   let rightReceipt = true
+  let wakeOnList = false
+  let idle = true
   const calls: string[][] = []
   const adapter = createOrcaCliAdapter(async (args) => {
     calls.push(args)
     switch (argsKey(args)) {
       case 'worktree ps': return found({ worktrees: [{ worktreeId: session.worktreeId, isActive: true }] })
-      case 'agent show': return found({ orcaSessionId: child, places: [place] })
-      case 'terminal list': return found({ truncated: false, terminals: [
+      case 'agent show': return found({ orcaSessionId: child, places: [{ ...place, state: idle ? 'done' : 'working' }] })
+      case 'terminal list':
+        if (wakeOnList) idle = false
+        return found({ truncated: false, terminals: [
         { handle: 'term_other', worktreeId: session.worktreeId, tabId: 'tab', leafId: 'other', ptyId: 'pty', connected: true },
         { handle: 'term_target', worktreeId: session.worktreeId, tabId: 'tab', leafId: 'leaf', ptyId: 'pty2', connected: matches }
       ] })
@@ -649,6 +698,11 @@ test('terminal closure must match the connected pane and verify the official clo
     ['terminal', 'close', '--terminal', 'term_target', '--json'])
   rightReceipt = false
   assert.equal(await adapter.closeSessionTab(session, () => true), 'unknown')
+  rightReceipt = true
+  wakeOnList = true
+  assert.equal(await adapter.closeSessionTab(session, () => true), 'unknown')
+  wakeOnList = false
+  idle = true
   matches = false
   assert.equal(await adapter.closeSessionTab(session, () => true), 'unknown')
   assert.equal(calls.filter((args) => argsKey(args) === 'terminal close').length, 2)
