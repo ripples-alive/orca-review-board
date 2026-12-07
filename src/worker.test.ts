@@ -99,7 +99,7 @@ test('worker transitions working -> review, supports complete/reopen/reply, and 
 
   // Opening workspace + focusing exact native chat tab does NOT clear review state.
   const openRes = await worker.request('card.open', { id: 's1', requestId: 'open-1' })
-  assert.equal(openRes.kind, 'workspace-only')
+  assert.equal(openRes.kind, 'focused')
   assert.equal(openRes.focus.activeCardId, 's1')
   assert.equal(worker.host.callsOf('workspace.open').length, 1)
   assert.deepEqual(cli.focusedTabs, ['首页导航改版'])
@@ -244,7 +244,7 @@ test('workspace changes transfer a singleton highlight and turn it off in a crow
   }
 })
 
-test('a workspace.open acknowledgement alone cannot click a tag before the visible workspace matches', async () => {
+test('a workspace.open acknowledgement alone cannot confirm a chat or authorize a local tab click', async () => {
   const cli = makeMockCli({ list: [running('chat', 'dev')] })
   const host = mockHost({ results: {
     'workspace.readContext': worktreeContext('other'),
@@ -253,7 +253,13 @@ test('a workspace.open acknowledgement alone cannot click a tag before the visib
     ] },
     'workspace.open': { opened: true }
   } })
-  workerModule.__setCliAdapterForTests(cli)
+  workerModule.__setCliAdapterForTests({
+    ...cli,
+    async selectNativeChat(_session, _current, workspaceConfirmed) {
+      assert.equal(workspaceConfirmed, false)
+      return false
+    }
+  })
   const worker = await mountWorker(workerModule, { host })
   try {
     await worker.request('board.get', { refresh: true })
@@ -262,6 +268,62 @@ test('a workspace.open acknowledgement alone cannot click a tag before the visib
     assert.equal(result.focus.activeCardId, null)
     assert.deepEqual(cli.focusedTabs, [])
     assert.deepEqual(host.callsOf('workspace.open'), [{ workspaceId: 'folder:dev' }])
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('Orca 1.4.293 can acknowledge a Git workspace without switching it, so exact native navigation opens root and child chats', async () => {
+  const legacyId = 'repo-id::/worktrees/dev'
+  const nativeId = 'identity:wt2:local:instance-id'
+  const initial = { ...worktreeContext('folder:bot-id'), branch: '', displayName: 'Coordinator' }
+  const destination = { ...worktreeContext(nativeId), branch: 'feature/dev', displayName: 'Dev' }
+  const host = mockHost({ results: {
+    'workspace.readContext': initial,
+    'workspace.list': { truncated: false, workspaces: [
+      { id: nativeId, kind: 'worktree', name: 'Dev', project: 'repo', projectId: 'repo-id',
+        path: '/worktrees/dev', branch: 'feature/dev', hostId: 'local' },
+      { id: 'folder:bot-id', kind: 'folder', name: 'Coordinator', project: null, projectId: null,
+        path: '/bots/coordinator', branch: null, hostId: null }
+    ] },
+    'workspace.open': { opened: true }
+  } })
+  const coordinator = running('bot', 'folder:bot-id', { botName: 'Coordinator' })
+  const rootChat = running('git-root', legacyId, { workspace: 'Dev' })
+  const childChat = running('git-child', legacyId, { workspace: 'Dev', scope: 'child-generation' })
+  const cli = makeMockCli({ list: [coordinator, rootChat, childChat] })
+  workerModule.__setCliAdapterForTests({
+    ...cli,
+    async scan() {
+      const catalog = await cli.scan()
+      return { ...catalog, edges: [{ child: childChat.id, parent: coordinator.id,
+        scope: 'child-generation', evidence: 'parent-pane', sourceId: coordinator.paneKey }] }
+    },
+    async selectNativeChat(session, current, workspaceConfirmed) {
+      assert.equal(workspaceConfirmed, false)
+      assert.ok(current())
+      cli.focusedTabs.push(session.id)
+      host.respond('workspace.readContext', destination)
+      return true
+    }
+  })
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    await worker.request('board.get', { refresh: true })
+    for (const [id, activeCardId] of [[rootChat.id, rootChat.id], [childChat.id, coordinator.id]]) {
+      const opened = await worker.request('card.open', { id, requestId: id })
+      assert.equal(opened.kind, 'focused')
+      assert.equal(opened.focus.source, 'navigation')
+      assert.equal(opened.focus.focusedWorktreeId, nativeId)
+      assert.equal(opened.focus.focusedSessionId, id)
+      assert.equal(opened.focus.activeCardId, activeCardId)
+      host.respond('workspace.readContext', initial)
+      await worker.emit('workspace.changed', { context: initial })
+    }
+    assert.deepEqual(host.callsOf('workspace.open'), [{ workspaceId: nativeId }, { workspaceId: nativeId }])
+    assert.deepEqual(cli.focusedTabs, [rootChat.id, childChat.id])
+    assert.deepEqual(cli.focusedBots, [])
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()

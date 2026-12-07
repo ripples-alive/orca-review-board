@@ -557,20 +557,28 @@ export default function activate(orca: OrcaWorkerApi): void {
         await orca.host.call('workspace.open', { workspaceId: targetId })
         workspaceOnly = false
         for (let i = 0; i < 3 && current(); i += 1) {
-          if ((await readHostFocus())?.workspaceId === targetId) {
+          if (workspaceMatches(session, (await readHostFocus())?.workspaceId)) {
             workspaceOnly = true
             break
           }
           if (i < 2) await new Promise((resolve) => setTimeout(resolve, 120))
         }
-        if (workspaceOnly && current() && !session.botName && session.kind === 'chat') {
-          // Recheck the native location after switching, in case the tab closed meanwhile.
-          if (await cli.getSessionLocation(session) === 'located' && current() && workspaceHint === targetId) {
-            await cli.selectNativeChat(session, () => current() && workspaceHint === targetId)
+        if (current() && !session.botName && session.kind === 'chat') {
+          // 1.4.293 can acknowledge workspace.open without changing the visible workspace.
+          // A scoped Jump result can select the existing chat from either workspace.
+          const canSelect = () => current() &&
+            (workspaceMatches(session, workspaceHint) || (!workspaceOnly && workspaceHint === initialWorkspace))
+          let selected = false
+          if (canSelect() && await cli.getSessionLocation(session) === 'located' && canSelect()) {
+            selected = await cli.selectNativeChat(session, canSelect, workspaceOnly)
             await readHostFocus()
           }
-          confirmed = exactFocusKnown && focusedId === id && workspaceHint === targetId
-          workspaceOnly = workspaceHint === targetId
+          workspaceOnly = workspaceMatches(session, workspaceHint)
+          confirmed = workspaceOnly && (exactFocusKnown ? focusedId === id : selected)
+          if (confirmed && !exactFocusKnown) {
+            focusedId = id
+            navigationFocus = true
+          }
         }
         if (workspaceOnly) message = `已切到工作区「${session.workspace}」，Orca 尚未确认目标标签获得焦点`
       }
@@ -632,10 +640,6 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   const subWs = orca.events.on('workspace.changed', (event) => {
     focusEvent += 1
-    if (navigationFocus) {
-      focusedId = null
-      navigationFocus = false
-    }
     applyHostContext(event.context)
     if (refreshedAt > 0) {
       void buildSnapshotFromStorage().catch(reportBackgroundError)

@@ -202,11 +202,14 @@ test('native chat clicks only a unique exact label inside a pinned window', asyn
   let duplicates = false
   const adapter = createOrcaCliAdapter(async (args) => {
     calls.push(args)
-    if (args[0] === 'computer') return found({ snapshot: { treeText: `15 sortable ${title} 关闭选项卡 ${title}`, window: { id: 4 } } })
+    if (args[0] === 'computer') return found({
+      snapshot: { treeText: `15 sortable ${title} 关闭选项卡 ${title}`, window: { id: 4 } },
+      ...(args[1] === 'click' ? { action: { verification: { state: 'verified' } } } : {})
+    })
     return fallback(args, [agent(child, { title }), ...(duplicates ? [agent(other, { title })] : [])])
   })
   await adapter.scan()
-  assert.equal(await adapter.selectNativeChat(target(), () => true), true)
+  assert.equal(await adapter.selectNativeChat(target(), () => true, true), true)
   const click = calls.find((args) => args[1] === 'click')
   assert.ok(click?.includes('--window-id') && click.includes('4') && click.includes('15'))
   assert.deepEqual(findChatElementsInTree('12 sortable Review t… Close tab Review t…', title), [])
@@ -214,7 +217,7 @@ test('native chat clicks only a unique exact label inside a pinned window', asyn
   duplicates = true
   await adapter.scan()
   const before = calls.length
-  assert.equal(await adapter.selectNativeChat(target(), () => true), false)
+  assert.equal(await adapter.selectNativeChat(target(), () => true, true), false)
   assert.equal(calls.length, before)
 })
 
@@ -286,7 +289,7 @@ test('the Jump palette selects the exact title, project and worktree in its orig
     return snapshot(input)
   })
   await adapter.scan()
-  assert.equal(await adapter.selectNativeChat(target(), () => true), true)
+  assert.equal(await adapter.selectNativeChat(target(), () => true, false), true)
   assert.equal(selected, true)
 })
 
@@ -381,16 +384,32 @@ test('a native mail envelope missing from both inbox windows stays unresolved an
   assert.equal(buildGraph(direct.sessions, direct.edges).membership.get(id)?.kind, 'root')
 })
 
-test('a Bot-owned Git worktree classifies Chat sessions by exact Bot directory membership', async () => {
+test('only an exact open Bot directory entry provides Bot routing and its real conversation title', async () => {
+  const untitled = 'untitled-chat'
+  const blank = 'blank-chat'
+  const home = 'home-chat'
+  const namedHome = 'custom-home-chat'
+  const agents = [agent(child, { title: 'Git task' }), ...[other, untitled, blank, home, namedHome].map((id) =>
+    agent(id, { title: 'assistant' }))]
   const adapter = createOrcaCliAdapter(async (args) => {
     if (argsKey(args) === 'worktree ps') return found({ worktrees: [{
-      worktreeId: 'wt-1', bot: 'assistant', agents: [agent(child), agent(other)]
+      worktreeId: 'wt-1', bot: 'assistant', agents
     }] })
-    if (argsKey(args) === 'bot chats') return found({ chats: [{ id: other, home: false, closed: false }] })
-    return fallback(args, [agent(child), agent(other)])
+    if (argsKey(args) === 'bot chats') return found({ chats: [
+      { id: child, closed: true, title: 'Closed chat' },
+      { id: other, home: false, closed: false, title: '  用 wg-quick 改造 WireGuard macOS 客户端  ' },
+      { id: untitled, home: false, closed: false, title: ' (untitled) ' },
+      { id: blank, home: false, closed: false, title: null },
+      { id: home, home: true, closed: false, title: 'Home' },
+      { id: namedHome, home: true, closed: false, title: '发布统筹' }
+    ] })
+    return fallback(args, agents)
   })
   const scan = await adapter.scan()
-  assert.deepEqual(scan.sessions.map(({ botName }) => botName), [undefined, 'assistant'])
+  assert.deepEqual(scan.sessions.map(({ botName, title }) => [botName, title]), [
+    [undefined, 'Git task'], ['assistant', '用 wg-quick 改造 WireGuard macOS 客户端'],
+    ['assistant', 'assistant'], ['assistant', 'assistant'], ['assistant', 'assistant'], ['assistant', '发布统筹']
+  ])
 })
 
 test('the Orca 1.4.293 terminal receipt verifies the exact split by handle, tab and worktree', async () => {

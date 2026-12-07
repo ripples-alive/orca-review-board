@@ -28,7 +28,7 @@ export interface OrcaCliAdapter {
   getSessionLocation(session: LiveSession): Promise<'located' | 'closed' | 'unknown'>
   focusSession(session: LiveSession, current: () => boolean): Promise<{ ok: boolean; message?: string }>
   focusBotChat(session: LiveSession, current: () => boolean): Promise<{ ok: boolean; message?: string }>
-  selectNativeChat(session: LiveSession, current: () => boolean): Promise<boolean>
+  selectNativeChat(session: LiveSession, current: () => boolean, workspaceConfirmed: boolean): Promise<boolean>
   sendReply(session: LiveSession, text: string): Promise<{ ok: boolean; message?: string }>
   readLatestReply(session: LiveSession): Promise<{ ok: boolean; text: string; error?: string }>
 }
@@ -610,8 +610,12 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
           const session = sessions.get(id)
           if (!session) return
           const chats = await botDirectory(session.hostId || 'local', bot)
-          if (chats.some((chat) => chat.closed !== true &&
-              formatSessionRef(str(chat.id) || str(chat.chatId)) === nativeId(session))) session.botName = bot
+          const chat = chats.find((chat) => chat.closed !== true &&
+            formatSessionRef(str(chat.id) || str(chat.chatId)) === nativeId(session))
+          if (!chat) return
+          session.botName = bot
+          const title = str(chat.title).trim()
+          session.title = title && !/^\(untitled\)$/i.test(title) && !(chat.home === true && title === 'Home') ? title : bot
         }))
       }
       const ownersById = new Map<string, WorkerOwner[]>()
@@ -1005,9 +1009,11 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
         (str(place.hostId) || 'local') === (session.hostId || 'local')) ? 'located' : 'unknown'
     },
 
-    async selectNativeChat(session, current) {
+    async selectNativeChat(session, current, workspaceConfirmed) {
       const titles = [...new Set([session.title, session.activityTitle || ''])].filter((title) => uniqueChatTitle(session, title))
       if (!titles.length || !current()) return false
+      // Only the Jump palette identifies a chat outside the currently shown workspace.
+      if (!workspaceConfirmed) return focusThroughJumpPalette(session, current)
       const args = ['--app', ORCA_BUNDLE_ID, '--session', `review-board-${session.id}`, '--no-screenshot', '--json']
       for (const title of titles) {
         const snap = await run(['computer', 'get-app-state', ...args, `--query=${title}`], 3500)
@@ -1017,7 +1023,7 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
         if (!snap.ok || !tab || !windowId) continue
         const clicked = await run(['computer', 'click', ...args, '--window-id', String(windowId),
           '--element-index', String(tab.index)], 3500)
-        if (clicked.ok) return true
+        if (clicked.ok && row(row(row(clicked.result).action).verification).state === 'verified') return true
       }
       return current() && focusThroughJumpPalette(session, current)
     },
