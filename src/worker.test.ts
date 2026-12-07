@@ -1,5 +1,7 @@
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { LiveSession } from './protocol'
+import { hashText } from './state'
+import { Buffer } from 'node:buffer'
 import type { OrcaCliAdapter } from './orcaCli'
 import * as workerModule from './worker'
 
@@ -670,5 +672,91 @@ test('complete protects the Bot home and working tab and archives when closing f
     } finally {
       await worker.deactivate()
     }
+  }
+})
+
+test('refresh repairs oversized legacy storage and preserves live cards, edges and completion across restarts', async () => {
+  const now = Date.now()
+  const storeKey = 'review-store-v1'
+  const budget = 200 * 1024
+  const storage = new Map<string, unknown>()
+  const body = '历史回复（🧪）'.repeat(150)
+  const session = (id: string, rawState: LiveSession['rawState'] = 'done'): LiveSession => ({
+    id, kind: 'chat', agent: 'codex', rawState, worktreeId: 'ws', workspace: '工作区', repo: 'repo',
+    paneKey: id, title: '会话 ' + id, updatedAt: now - 1000, lastAssistantMessage: body, prompt: body
+  })
+  const records: Record<string, unknown> = {}
+  function seed(s: LiveSession, bucket: 'done' | 'review' | 'working', extra: Record<string, unknown> = {}) {
+    records[s.id] = {
+      id: s.id, bucket, lastRawState: s.rawState, lastUpdatedAt: s.updatedAt, lastReplyHash: hashText(body),
+      reviewSinceAt: bucket === 'review' ? now - 500 : null,
+      completedAt: bucket === 'done' ? now - 500 : null, completedTurnAt: s.updatedAt,
+      completedReplyHash: bucket === 'done' ? hashText(body) : null, lastPromptHash: hashText(body),
+      lastSeenAt: now - 500, session: { ...s, toolInput: body }, ...extra
+    }
+  }
+  const history = Array.from({ length: 230 }, (_, i) => session('history-' + i))
+  history.forEach((s, i) => seed(s, 'done', { lastSeenAt: now - 1000 * (i + 1) }))
+  const review = session('review')
+  const working = session('working', 'working')
+  const archivedParent = session('parent')
+  const child = { ...session('child', 'working'), scope: 'assignment', delegated: true }
+  seed(review, 'review')
+  seed(working, 'working')
+  seed(archivedParent, 'done', { lastSeenAt: now - 8 * 24 * 60 * 60 * 1000 })
+  seed(child, 'working', { edge: {
+    child: child.id, parent: archivedParent.id, scope: child.scope, evidence: 'assigned-delegator', sourceId: 'dispatch'
+  } })
+  const legacy = { version: 1, bootstrapped: true, records }
+  assert.ok(Buffer.byteLength(JSON.stringify(legacy), 'utf8') > 300_000)
+  storage.set(storeKey, legacy)
+  const host = mockHost({
+    settings: { showCompleted: true, seedExistingDoneOnFirstRun: false },
+    results: {
+      'storage.get': ({ key }: { key: string }) => ({ value: storage.get(key) ?? null }),
+      'storage.set': ({ key, value }: { key: string; value: unknown }) => {
+        const bytes = Buffer.byteLength(JSON.stringify(value), 'utf8')
+        if (bytes > 262_144) throw new Error('value exceeds 262144 bytes')
+        assert.ok(bytes < budget)
+        storage.set(key, value)
+        return { ok: true }
+      }
+    }
+  })
+  const sessionsRef = { list: [review, working, child, ...history.slice(0, 40)] }
+  workerModule.__setCliAdapterForTests(makeMockCli(sessionsRef))
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    const snap = await worker.request('board.get', { refresh: true })
+    assert.equal(snap.error, null)
+    assert.deepEqual(snap.cards.filter((card) => card.bucket === 'review').map((card) => card.id), ['review'])
+    assert.deepEqual(snap.cards.filter((card) => card.bucket === 'working').map((card) => card.id).sort(), ['parent', 'working'])
+    assert.deepEqual(snap.cards.find((card) => card.id === 'parent')?.children?.map((item) => item.id), ['child'])
+    assert.ok(snap.cards.filter((card) => card.bucket === 'done').length <= 30)
+    assert.ok(worker.posts.length > 0)
+    for (const { payload } of worker.posts) assert.ok(Buffer.byteLength(JSON.stringify(payload), 'utf8') < budget)
+    const repaired = storage.get(storeKey)
+    assert.ok(repaired !== legacy)
+    assert.ok(!JSON.stringify(repaired).includes('toolInput'))
+    assert.ok(!JSON.stringify(repaired).includes(body))
+    const detail = await worker.request('card.detail', { id: 'review' })
+    assert.equal(detail.text, body)
+  } finally {
+    await worker.deactivate()
+  }
+
+  // These older records were outside the retention window. A repeated reply stays completed
+  // even when the user disabled first-run history seeding. A genuinely new reply needs review.
+  sessionsRef.list = [review, working, child, history[229], {
+    ...history[228], lastAssistantMessage: '新回复', updatedAt: now + 2000
+  }]
+  const restarted = await mountWorker(workerModule, { host })
+  try {
+    const snap = await restarted.request('board.get', { refresh: true })
+    assert.equal(snap.cards.find((card) => card.id === 'history-229')?.bucket, 'done')
+    assert.equal(snap.cards.find((card) => card.id === 'history-228')?.bucket, 'review')
+    assert.deepEqual(snap.cards.find((card) => card.id === 'parent')?.children?.map((item) => item.id), ['child'])
+  } finally {
+    await restarted.deactivate()
   }
 })
