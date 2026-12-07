@@ -432,6 +432,40 @@ test('missing Bot home, Bot side outside its workspace, and running sessions ski
   }
 })
 
+test('a matching release archives a missing working child and moves its parent to review', async () => {
+  const parent = running('parent', 'dev', { rawState: 'done', lastAssistantMessage: 'Waiting for child' })
+  const child = running('child', 'dev', { scope: 'child-generation', delegated: true })
+  const source = { list: [parent, child] }
+  const base = makeMockCli(source)
+  const released = new Map<string, string>()
+  workerModule.__setCliAdapterForTests({
+    ...base,
+    async scan() {
+      return { ...await base.scan(), released, edges: [{
+        child: child.id, parent: parent.id, scope: 'child-generation', evidence: 'parent-pane', sourceId: parent.paneKey
+      }] }
+    }
+  })
+  const worker = await mountWorker(workerModule, { host: mockHost({ settings: { seedExistingDoneOnFirstRun: false } }) })
+  try {
+    const before = await worker.request('board.get', { refresh: true })
+    assert.equal(before.cards.find(({ id }) => id === parent.id)?.bucket, 'working')
+    source.list = [parent]
+    released.set(child.id, 'earlier-generation')
+    const stale = await worker.request('board.get', { refresh: true })
+    assert.equal(stale.cards.find(({ id }) => id === parent.id)?.activeChildCount, 1)
+    source.list = [{ ...parent, lastAssistantMessage: 'Child work reviewed', updatedAt: parent.updatedAt + 10_000 }]
+    released.set(child.id, 'child-generation')
+    const after = await worker.request('board.get', { refresh: true })
+    const card = after.cards.find(({ id }) => id === parent.id)
+    assert.equal(card?.activeChildCount, 0)
+    assert.deepEqual(card?.children, [])
+    assert.equal(card?.bucket, 'review')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
 test('a status event from a quickly reopened pane invalidates an in-flight close observation', async () => {
   const source = { list: [running('reopen-race', 'dev', { rawState: 'done', lastAssistantMessage: 'ready' })] }
   const base = makeMockCli(source)

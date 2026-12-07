@@ -325,7 +325,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const archived = new Map<string, 'closed' | 'released'>()
       const missing = Object.values(prior.records).flatMap((record) => {
         const session = record.session
-        if (!session || listed.has(session.id) || record.archivedBy || !canArchiveClosedTab(session)) return []
+        if (!session || listed.has(session.id) || record.archivedBy) return []
         if (scan.released.get(session.id) && scan.released.get(session.id) === session.scope) {
           archived.set(session.id, 'released')
           return []
