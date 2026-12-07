@@ -238,7 +238,7 @@ test('Bot must return focused and terminal must confirm a connected exact split 
     assert.ok(args.includes('term_good'))
     return found({ focus: { handle: 'term_good', tabId: 'tab', navigated, activeLeafId } })
   })
-  const bot = target({ botName: 'coordinator' })
+  const bot = target({ botName: 'coordinator', botHome: true })
   assert.equal((await adapter.focusBotChat(bot, () => true)).ok, false)
   focused = true
   assert.equal((await adapter.focusBotChat(bot, () => true)).ok, true)
@@ -384,7 +384,7 @@ test('a native mail envelope missing from both inbox windows stays unresolved an
   assert.equal(buildGraph(direct.sessions, direct.edges).membership.get(id)?.kind, 'root')
 })
 
-test('only an exact open Bot directory entry provides Bot routing and its real conversation title', async () => {
+test('Bot workspace identity blocks Git routing and only the exact open directory entry supplies the home flag and title', async () => {
   const untitled = 'untitled-chat'
   const blank = 'blank-chat'
   const home = 'home-chat'
@@ -406,9 +406,10 @@ test('only an exact open Bot directory entry provides Bot routing and its real c
     return fallback(args, agents)
   })
   const scan = await adapter.scan()
-  assert.deepEqual(scan.sessions.map(({ botName, title }) => [botName, title]), [
-    [undefined, 'Git task'], ['assistant', '用 wg-quick 改造 WireGuard macOS 客户端'],
-    ['assistant', 'assistant'], ['assistant', 'assistant'], ['assistant', 'assistant'], ['assistant', '发布统筹']
+  assert.deepEqual(scan.sessions.map(({ botName, botHome, title }) => [botName, botHome, title]), [
+    ['assistant', undefined, 'Git task'], ['assistant', false, '用 wg-quick 改造 WireGuard macOS 客户端'],
+    ['assistant', false, 'assistant'], ['assistant', false, 'assistant'],
+    ['assistant', true, 'assistant'], ['assistant', true, '发布统筹']
   ])
 })
 
@@ -506,4 +507,149 @@ test('an uphill question preserves the coordinator tree with or without its inbo
     assert.equal(view.cards[0].children?.[0].rawState, sample.state)
     assert.equal(view.cards[0].blockedChildCount, Number(sample.state !== 'working'))
   }
+})
+
+const windowId = 42
+const homeTab = '    10 sortable 主聊天, 主聊天：bot 的主要对话。它的记忆、自动化以及他人的请求都会汇集到这里'
+const sideTab = '      11 sortable Review task, 支线聊天：与此 bot 讨论另一个话题'
+const gitTab = '      11 sortable Review task 关闭选项卡 Review task'
+const newTab = '    12 pop up button 新标签页'
+
+function tabFixture(bot = true) {
+  const session = target({ rawState: 'done', ...(bot ? { botName: 'assistant', botHome: false, repo: 'Bots' } : {}) })
+  const window = { id: windowId, isMinimized: false, isOffscreen: false }
+  const fixture = {
+    lines: bot ? [homeTab, sideTab, newTab] : [gitTab, newTab],
+    windows: [window],
+    active: 'wt-1',
+    truncated: false,
+    after: [] as string[],
+    directory: [{ id: child, home: false, closed: false, title: session.title }],
+    place: agent(child, { state: 'done', title: session.title }),
+    calls: [] as string[][],
+    clickOk: true,
+    confirmFocus: true
+  }
+  function snapshot(lines: string[], focusedElementId?: number) {
+    return { window, treeText: ['  9 container', ...lines].join('\n'), focusedElementId,
+      truncation: { truncated: fixture.truncated, maxDepthReached: false } }
+  }
+  const adapter = createOrcaCliAdapter(async (args) => {
+    fixture.calls.push(args)
+    switch (argsKey(args)) {
+      case 'worktree ps':
+        return found({ worktrees: [{ worktreeId: fixture.active, isActive: true,
+          ...(bot ? { repo: 'Bots', bot: 'assistant' } : { repo: 'project' }) }] })
+      case 'bot chats':
+        assert.ok(!args.includes('open'))
+        return found({ chats: fixture.directory })
+      case 'computer list-windows': return found({ windows: fixture.windows })
+      case 'computer get-app-state': return found({ snapshot: snapshot(fixture.lines) })
+      case 'computer click':
+        assert.ok(args.includes('11'))
+        assert.ok(args.includes(String(windowId)))
+        return fixture.clickOk ? found({ snapshot: snapshot(fixture.after.length ? fixture.after : fixture.lines,
+          args.includes('Shift') && fixture.confirmFocus ? 11 : undefined),
+          action: { delivery: 'background', path: 'synthetic', targetWindowId: windowId } }) : { ok: false }
+      case 'agent show': return found({ orcaSessionId: child, places: [fixture.place] })
+      default: return fallback(args, [agent(child, { state: 'done', title: session.title })])
+    }
+  })
+  return { fixture, session, adapter }
+}
+
+test('Bot tab absence requires the active, anchored full strip and unambiguous directory identity', async () => {
+  const { fixture, session, adapter } = tabFixture()
+  assert.equal((await adapter.readBotTabStates([session])).get(session.id), 'open')
+  fixture.lines = [homeTab, newTab]
+  assert.equal((await adapter.readBotTabStates([session])).get(session.id), 'closed')
+  fixture.active = 'elsewhere'
+  assert.equal((await adapter.readBotTabStates([session])).size, 0)
+  fixture.active = 'wt-1'
+  fixture.lines = [newTab]
+  assert.equal((await adapter.readBotTabStates([session])).size, 0)
+  fixture.lines = [homeTab, newTab]
+  fixture.truncated = true
+  assert.equal((await adapter.readBotTabStates([session])).size, 0)
+  fixture.truncated = false
+  fixture.lines = [homeTab, sideTab.replace('Review task', 'Review t…'), newTab]
+  assert.equal((await adapter.readBotTabStates([session])).size, 0)
+  fixture.lines = [homeTab, newTab, '  13 dialog Confirmation']
+  assert.equal((await adapter.readBotTabStates([session])).size, 0)
+  fixture.lines = [homeTab, newTab]
+  fixture.windows.push({ ...fixture.windows[0], id: 43 })
+  assert.equal((await adapter.readBotTabStates([session])).size, 0)
+  fixture.windows.pop()
+  fixture.directory.push({ ...fixture.directory[0], id: other })
+  assert.equal((await adapter.readBotTabStates([session])).size, 0)
+  assert.equal(fixture.calls.filter((args) => argsKey(args) === 'computer click').length, 0)
+})
+
+test('Bot side open only activates the existing target, while closed and ambiguous tabs receive no input', async () => {
+  const { fixture, session, adapter } = tabFixture()
+  assert.equal(await adapter.selectBotSideChat(session, () => true), 'focused')
+  assert.ok(fixture.calls.find((args) => argsKey(args) === 'computer click')?.includes('Shift'))
+  fixture.confirmFocus = false
+  assert.equal(await adapter.selectBotSideChat(session, () => true), 'unknown')
+  fixture.calls.length = 0
+  fixture.lines = [homeTab, newTab]
+  assert.equal(await adapter.selectBotSideChat(session, () => true), 'closed')
+  fixture.lines = [homeTab, sideTab, sideTab.replace('11', '14'), newTab]
+  assert.equal(await adapter.selectBotSideChat(session, () => true), 'unknown')
+  assert.equal((await adapter.focusBotChat(session, () => true)).ok, false)
+  assert.equal(fixture.calls.filter((args) => args.includes('open') || argsKey(args) === 'computer click').length, 0)
+})
+
+test('chat closure uses the exact sortable middle click and reads back the remaining tabs', async () => {
+  for (const bot of [true, false]) {
+    const { fixture, session, adapter } = tabFixture(bot)
+    await adapter.scan()
+    fixture.after = bot ? [homeTab, newTab] : ['      13 sortable Another tab 关闭选项卡 Another tab', newTab]
+    if (!bot) fixture.lines.splice(-1, 0, fixture.after[0])
+    assert.equal(await adapter.closeSessionTab(session, () => true), 'closed')
+    const click = fixture.calls.find((args) => argsKey(args) === 'computer click')
+    assert.ok(click?.includes('middle'))
+    fixture.clickOk = false
+    assert.equal(await adapter.closeSessionTab(session, () => true), 'unknown')
+    fixture.clickOk = true
+    fixture.after = []
+    assert.equal(await adapter.closeSessionTab(session, () => true), 'unknown')
+    const clickCount = fixture.calls.filter((args) => argsKey(args) === 'computer click').length
+    fixture.lines.splice(-1, 0, (bot ? sideTab : gitTab).replace('11', '14'))
+    assert.equal(await adapter.closeSessionTab(session, () => true), 'unknown')
+    fixture.place = { ...fixture.place, state: 'working' }
+    assert.equal(await adapter.closeSessionTab(session, () => true), 'unknown')
+    fixture.active = 'elsewhere'
+    assert.equal(await adapter.closeSessionTab(session, () => true), 'other-workspace')
+    assert.equal(fixture.calls.filter((args) => argsKey(args) === 'computer click').length, clickCount)
+  }
+})
+
+test('terminal closure must match the connected pane and verify the official close receipt', async () => {
+  const session = target({ kind: 'terminal', rawState: 'done', paneKey: 'tab:leaf' })
+  const place = agent(child, { state: 'done', paneKey: session.paneKey })
+  let matches = true
+  let rightReceipt = true
+  const calls: string[][] = []
+  const adapter = createOrcaCliAdapter(async (args) => {
+    calls.push(args)
+    switch (argsKey(args)) {
+      case 'worktree ps': return found({ worktrees: [{ worktreeId: session.worktreeId, isActive: true }] })
+      case 'agent show': return found({ orcaSessionId: child, places: [place] })
+      case 'terminal list': return found({ truncated: false, terminals: [
+        { handle: 'term_other', worktreeId: session.worktreeId, tabId: 'tab', leafId: 'other', ptyId: 'pty', connected: true },
+        { handle: 'term_target', worktreeId: session.worktreeId, tabId: 'tab', leafId: 'leaf', ptyId: 'pty2', connected: matches }
+      ] })
+      case 'terminal close': return found({ close: { handle: rightReceipt ? 'term_target' : 'wrong', tabId: 'tab', ptyKilled: true } })
+      default: throw new Error(args.join(' '))
+    }
+  })
+  assert.equal(await adapter.closeSessionTab(session, () => true), 'closed')
+  assert.deepEqual(calls.find((args) => argsKey(args) === 'terminal close')?.slice(0, 5),
+    ['terminal', 'close', '--terminal', 'term_target', '--json'])
+  rightReceipt = false
+  assert.equal(await adapter.closeSessionTab(session, () => true), 'unknown')
+  matches = false
+  assert.equal(await adapter.closeSessionTab(session, () => true), 'unknown')
+  assert.equal(calls.filter((args) => argsKey(args) === 'terminal close').length, 2)
 })

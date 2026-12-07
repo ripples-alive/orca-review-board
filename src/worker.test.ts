@@ -27,6 +27,9 @@ function makeMockCli(sessionsRef: { list: LiveSession[] }): OrcaCliAdapter & {
         released: new Map(), activeWorktreeId: null, warnings: [], canCheckClosure: () => false }
     },
     async getSessionLocation() { return 'located' },
+    async readBotTabStates() { return new Map() },
+    async selectBotSideChat() { return 'unknown' },
+    async closeSessionTab() { return 'unknown' },
     async focusSession(s) {
       focused.push(s.id)
       return { ok: true }
@@ -188,6 +191,7 @@ test('card.open routes bot sessions directly through native focusBotChat without
         paneKey: 'p-bot',
         title: '总控助手',
         botName: '总控助手',
+        botHome: true,
         activityTitle: '日常统筹主聊天',
         lastAssistantMessage: '我是常驻侧栏的总控入口。',
         updatedAt: 5000
@@ -337,7 +341,7 @@ test('a late terminal response cannot overwrite a newer navigation or block repl
   const hold = new Promise<void>((resolve) => { resolveOld = resolve })
   const cli = makeMockCli({ list: [
     running('terminal', 'dev', { kind: 'terminal' }),
-    running('bot', 'dev', { botName: 'assistant' })
+    running('bot', 'dev', { botName: 'assistant', botHome: true })
   ] })
   workerModule.__setCliAdapterForTests({
     ...cli,
@@ -442,7 +446,7 @@ test('a status event from a quickly reopened pane invalidates an in-flight close
 })
 
 test('failed Bot and terminal focus share exact workspace fallback and never report session focus', async () => {
-  const source = { list: [running('bot-fallback', 'dev', { botName: 'assistant' }),
+  const source = { list: [running('bot-fallback', 'dev', { botName: 'assistant', botHome: true }),
     running('terminal-fallback', 'dev', { kind: 'terminal' })] }
   const cli = makeMockCli(source)
   workerModule.__setCliAdapterForTests({
@@ -476,7 +480,7 @@ test('failed Bot and terminal focus share exact workspace fallback and never rep
 test('navigation focus is a receipt and cannot return after leaving for another worktree', async () => {
   const host = mockHost({ results: { 'workspace.readContext': worktreeContext('dev') } })
   workerModule.__setCliAdapterForTests(makeMockCli({ list: [
-    running('bot-receipt', 'dev', { botName: 'assistant' }), running('chat', 'dev'), running('solo', 'other')
+    running('bot-receipt', 'dev', { botName: 'assistant', botHome: true }), running('chat', 'dev'), running('solo', 'other')
   ] }))
   const worker = await mountWorker(workerModule, { host })
   try {
@@ -499,5 +503,106 @@ test('navigation focus is a receipt and cannot return after leaving for another 
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
+  }
+})
+
+test('confirmed absent Bot tabs stay archived outside their workspace and new activity resurfaces', async () => {
+  const session = running('side', 'bot-wt', { botName: 'assistant', botHome: false, rawState: 'done', lastAssistantMessage: 'ready' })
+  const source = { list: [session] }
+  const cli = makeMockCli(source)
+  let activeWorktreeId = 'bot-wt'
+  let presence: 'open' | 'closed' = 'open'
+  let probes = 0
+  workerModule.__setCliAdapterForTests({
+    ...cli,
+    async scan() { return { ...await cli.scan(), activeWorktreeId } },
+    async readBotTabStates() { probes += 1; return new Map([[session.id, presence]]) }
+  })
+  const worker = await mountWorker(workerModule, { host: mockHost({ settings: { seedExistingDoneOnFirstRun: false } }) })
+  try {
+    assert.equal((await worker.request('board.get', { refresh: true })).counts.review, 1)
+    presence = 'closed'
+    activeWorktreeId = 'elsewhere'
+    assert.equal((await worker.request('board.get', { refresh: true })).counts.review, 1)
+    assert.equal(probes, 1)
+    activeWorktreeId = 'bot-wt'
+    assert.equal((await worker.request('board.get', { refresh: true })).cards[0].unavailable, true)
+    activeWorktreeId = 'elsewhere'
+    assert.equal((await worker.request('board.get', { refresh: true })).counts.done, 1)
+    source.list = [{ ...session, rawState: 'working', updatedAt: session.updatedAt + 1000 }]
+    assert.equal((await worker.request('board.get', { refresh: true })).counts.working, 1)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('open archives a closed Bot side, Git chat and terminal without asking Orca to open any of them', async () => {
+  const source = { list: [
+    running('side', 'dev', { botName: 'assistant', botHome: false }),
+    running('git', 'dev'),
+    running('terminal', 'dev', { kind: 'terminal' })
+  ].map((session) => ({ ...session, rawState: 'done' as const, lastAssistantMessage: 'ready' })) }
+  const cli = makeMockCli(source)
+  workerModule.__setCliAdapterForTests({
+    ...cli,
+    async scan() { return { ...await cli.scan(), canCheckClosure: () => true } },
+    async selectBotSideChat() { return 'closed' },
+    async getSessionLocation() { return 'closed' }
+  })
+  const host = mockHost({ settings: { seedExistingDoneOnFirstRun: false },
+    results: { 'workspace.readContext': worktreeContext('dev') } })
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    assert.equal((await worker.request('board.get', { refresh: true })).counts.review, 3)
+    for (const session of source.list) {
+      const result = await worker.request('card.open', { id: session.id, requestId: session.id })
+      assert.equal(result.kind, 'closed')
+      assert.match(result.message ?? '', /已自动确认完成/)
+      assert.equal(result.snapshot?.cards.find((card) => card.id === session.id)?.unavailable, true)
+    }
+    assert.equal((await worker.request('board.get', {})).counts.review, 0)
+    assert.deepEqual([...cli.focused, ...cli.focusedTabs, ...cli.focusedBots], [])
+    assert.deepEqual(host.callsOf('workspace.open'), [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('complete protects the Bot home and working tab and archives when closing fails or is disabled', async () => {
+  for (const enabled of [true, false]) {
+    const sessions = [
+      running('home', 'dev', { botName: 'assistant', botHome: true, rawState: 'done', lastAssistantMessage: 'ready' }),
+      running('running', 'dev'),
+      running('other', 'elsewhere', { rawState: 'done', lastAssistantMessage: 'ready' }),
+      running('failure', 'dev', { rawState: 'done', lastAssistantMessage: 'ready' })
+    ]
+    const cli = makeMockCli({ list: sessions })
+    const closed: string[] = []
+    workerModule.__setCliAdapterForTests({
+      ...cli,
+      async closeSessionTab(session) {
+        closed.push(session.id)
+        if (session.id === 'failure') throw new Error('desktop unavailable')
+        return 'other-workspace'
+      }
+    })
+    const host = mockHost({ settings: { seedExistingDoneOnFirstRun: false, closeTabOnComplete: enabled },
+      results: { 'workspace.readContext': worktreeContext('dev') } })
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      await worker.request('board.get', { refresh: true })
+      for (const session of sessions) {
+        const response = await worker.request('card.complete', { id: session.id })
+        assert.equal(response.ok, true)
+        assert.equal(response.snapshot?.cards.find((card) => card.id === session.id)?.bucket, 'done')
+        if (enabled && session.id === 'other') assert.match(response.message ?? '', /其他工作区/)
+        if (enabled && session.id === 'failure') assert.match(response.message ?? '', /未能核实/)
+      }
+      assert.equal((await worker.request('board.get', { refresh: true })).counts.done, 4)
+      assert.deepEqual(closed, enabled ? ['other', 'failure'] : [])
+      assert.deepEqual(host.callsOf('workspace.open'), [])
+    } finally {
+      await worker.deactivate()
+    }
   }
 })

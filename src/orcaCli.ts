@@ -28,6 +28,9 @@ export interface OrcaCliAdapter {
   getSessionLocation(session: LiveSession): Promise<'located' | 'closed' | 'unknown'>
   focusSession(session: LiveSession, current: () => boolean): Promise<{ ok: boolean; message?: string }>
   focusBotChat(session: LiveSession, current: () => boolean): Promise<{ ok: boolean; message?: string }>
+  readBotTabStates(sessions: readonly LiveSession[]): Promise<ReadonlyMap<string, 'open' | 'closed'>>
+  selectBotSideChat(session: LiveSession, current: () => boolean): Promise<'focused' | 'closed' | 'unknown'>
+  closeSessionTab(session: LiveSession, current: () => boolean): Promise<'closed' | 'other-workspace' | 'unknown'>
   selectNativeChat(session: LiveSession, current: () => boolean, workspaceConfirmed: boolean): Promise<boolean>
   sendReply(session: LiveSession, text: string): Promise<{ ok: boolean; message?: string }>
   readLatestReply(session: LiveSession): Promise<{ ok: boolean; text: string; error?: string }>
@@ -36,6 +39,77 @@ export interface OrcaCliAdapter {
 const ORCA_BUNDLE_ID = 'com.stablyai.orca'
 const JUMP_BUTTON = /^\s*(\d+) button (?:搜索 bots、工作区和浏览器标签页|搜索工作树和浏览器标签页|Search bots, workspaces, and browser tabs|Search worktrees and browser tabs)\s*$/m
 const JUMP_INPUT = /\bcombo box \(expanded, settable\) (?:跳转到|Jump to)(?:\.\.\.|…)/
+const BOT_HOME = /, (?:主聊天[：:]|Home Chat[：:])/
+const BOT_SIDE = /^(.+), (?:支线聊天[：:]|Side Chat[：:])/i
+const CLIPPED_TITLE = /(?:…|\.\.\.)$/
+
+type TabStrip = {
+  args: string[]
+  windowId: number
+  tree: string
+  view: string
+  tabs: { index: number; label: string; selected: boolean }[]
+}
+
+function parseTabStrip(result: unknown, args: string[], windowId: number): TabStrip | undefined {
+  const snapshot = row(row(result).snapshot)
+  const window = row(snapshot.window)
+  const truncation = row(snapshot.truncation)
+  const tree = str(snapshot.treeText)
+  if (window.id !== windowId || window.isMinimized !== false || window.isOffscreen !== false ||
+      truncation.truncated !== false || truncation.maxDepthReached !== false || snapshot.treeDiff ||
+      JUMP_INPUT.test(tree) || /^\s*(?:\d+\s+(?:dialog|alert|sheet|menu|popover|对话框|菜单)(?:\s|$)|\.\.\. .*not shown)/im.test(tree)) {
+    return undefined
+  }
+  // One complete native strip. Other groups or an overflow control make absence inconclusive.
+  const lines = tree.split('\n')
+  const create = lines.flatMap((line, index) => /^\s*\d+ pop up button (?:新标签页|New Tab)\s*$/i.test(line) ? [index] : [])
+  if (create.length !== 1 ||
+      /^\s*\d+ (?:pop up )?button (?:显示更多标签页|更多标签页|Show more tabs|More tabs)(?:\s|$)/im.test(tree)) return undefined
+  const depth = (line: string) => line.search(/\S/)
+  const marker = create[0]
+  let parent = marker - 1
+  while (parent >= 0 && (!/^\s*\d+ /.test(lines[parent]) || depth(lines[parent]) >= depth(lines[marker]))) parent -= 1
+  if (parent < 0 || !/^\s*\d+ container\s*$/.test(lines[parent])) return undefined
+  const tabs = [...lines.slice(parent + 1, marker).join('\n').matchAll(/^\s*(\d+) sortable (?:\((selected)\) )?(.+)$/gm)].map((match) => ({
+    index: Number(match[1]), label: match[3].trim(),
+    selected: match[2] === 'selected' || snapshot.focusedElementId === Number(match[1])
+  }))
+  const viewStart = lines.findIndex((line, index) => index > marker && /^\s*\d+ /.test(line) && depth(line) <= depth(lines[parent]))
+  const viewEnd = viewStart < 0 ? -1 :
+    lines.findIndex((line, index) => index > viewStart && /^\s*\d+ /.test(line) && depth(line) <= depth(lines[viewStart]))
+  const view = viewStart < 0 ? '' : lines.slice(viewStart, viewEnd < 0 ? undefined : viewEnd)
+    .map((line) => line.replace(/^\s*\d+ /, '')).join('\n')
+  return { args, windowId, tree, tabs, view }
+}
+
+function matchBotSideTab(strip: TabStrip, session: LiveSession, chats: JsonRow[]) {
+  const title = session.title
+  if (session.botHome !== false || !title || CLIPPED_TITLE.test(title) ||
+      strip.tabs.filter(({ label }) => BOT_HOME.test(label)).length !== 1) return { kind: 'unknown' } as const
+  const sameTitle = chats.filter((chat) => str(chat.title).trim() === title)
+  if (sameTitle.length !== 1 || sameTitle[0].home !== false || sameTitle[0].closed !== false ||
+      formatSessionRef(str(sameTitle[0].id) || str(sameTitle[0].chatId)) !== nativeId(session)) {
+    return { kind: 'unknown' } as const
+  }
+  const sides = strip.tabs.filter(({ label }) => !BOT_HOME.test(label))
+  const matching = []
+  for (const tab of sides) {
+    const visible = tab.label.match(BOT_SIDE)?.[1]
+    if (!visible) return { kind: 'unknown' } as const
+    if (CLIPPED_TITLE.test(visible)) {
+      if (title.startsWith(visible.replace(CLIPPED_TITLE, '').trimEnd())) return { kind: 'unknown' } as const
+    } else if (visible === title) matching.push(tab)
+    if (!chats.some((chat) => chat.closed === false && chat.home === false &&
+        (str(chat.title).trim() === visible ||
+          (CLIPPED_TITLE.test(visible) && str(chat.title).trim().startsWith(visible.replace(CLIPPED_TITLE, '').trimEnd()))))) {
+      return { kind: 'unknown' } as const
+    }
+  }
+  if (!matching.length) return { kind: 'closed' } as const
+  if (matching.length !== 1) return { kind: 'unknown' } as const
+  return { kind: 'open', tab: matching[0] } as const
+}
 
 function computerSnapshot(result: unknown): { tree: string; windowId?: number } {
   const snapshot = (result as { snapshot?: { treeText?: string; window?: { id?: number } } } | undefined)?.snapshot
@@ -358,6 +432,69 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
   let probeOffset = 0
   const DIRECT_MAIL = new Set(['handoff', 'dispatch', 'directive', 'question'])
 
+  async function activeWorkspace(session: LiveSession): Promise<'same' | 'other' | 'unknown'> {
+    const reply = await run(['worktree', 'ps', '--limit', '10000', '--json', ...onHost()], 3500)
+    const data = row(reply.result)
+    const active = rows(data.worktrees).filter((workspace) => workspace.isActive === true)
+    if (!reply.ok || coverageOf(data) !== 'complete' || active.length !== 1) return 'unknown'
+    const workspace = active[0]
+    return workspace.worktreeId === session.worktreeId &&
+      (str(workspace.hostId) || 'local') === (session.hostId || 'local') &&
+      (session.botName ? workspace.bot === session.botName && workspace.repo === 'Bots' : workspace.repo !== 'Bots')
+      ? 'same' : 'other'
+  }
+
+  async function readTabStrip(session: LiveSession, purpose: 'scan' | 'focus' | 'close'): Promise<TabStrip | undefined> {
+    if ((session.hostId || 'local') !== 'local' || await activeWorkspace(session) !== 'same') return undefined
+    const common = ['--app', ORCA_BUNDLE_ID, '--session', `review-board-tabs-${purpose}`, '--no-screenshot', '--json', ...onHost()]
+    const listed = await run(['computer', 'list-windows', '--app', ORCA_BUNDLE_ID, '--json', ...onHost()], 3500)
+    const windows = rows(row(listed.result).windows)
+    if (!listed.ok || windows.length !== 1) return undefined
+    const window = windows[0]
+    if (typeof window.id !== 'number' || !Number.isSafeInteger(window.id) || window.id <= 0 ||
+        window.isMinimized !== false || window.isOffscreen !== false) return undefined
+    const args = [...common, '--window-id', String(window.id)]
+    const reply = await run(['computer', 'get-app-state', ...args], 3500)
+    if (!reply.ok || await activeWorkspace(session) !== 'same') return undefined
+    return parseTabStrip(reply.result, args, window.id)
+  }
+
+  async function readBotDirectory(session: LiveSession): Promise<JsonRow[]> {
+    const reply = await run(['bot', 'chats', `--bot=${session.botName}`, '--all', '--json', ...onHost(session.hostId)], 5000)
+    const data = row(reply.result)
+    return reply.ok && coverageOf(data) === 'complete' ? rows(data.chats) : []
+  }
+
+  async function clickTab(strip: TabStrip, index: number, close: boolean): Promise<TabStrip | undefined> {
+    const clicked = await run(['computer', 'click', ...strip.args, '--element-index', String(index),
+      ...(close ? ['--mouse-button', 'middle'] : ['--modifiers', 'Shift']), '--full-tree'], 5000)
+    const action = row(row(clicked.result).action)
+    if (!clicked.ok || action.targetWindowId !== strip.windowId || action.path !== 'synthetic' ||
+        action.delivery !== 'background') return undefined
+    return parseTabStrip(clicked.result, strip.args, strip.windowId)
+  }
+
+  async function listTerminals(session: LiveSession) {
+    const selector = /^(?:folder:|id:|identity:)/.test(session.worktreeId) ? session.worktreeId : `id:${session.worktreeId}`
+    return run(['terminal', 'list', '--worktree', selector, '--json', ...onHost(session.hostId)])
+  }
+
+  function exactTerminal(session: LiveSession, result: Awaited<ReturnType<typeof listTerminals>>) {
+    const data = row(result.result)
+    if (!result.ok || coverageOf(data) !== 'complete') return undefined
+    const matches = rows(data.terminals).filter((item) => item.connected === true && str(item.ptyId) &&
+      item.worktreeId === session.worktreeId && str(item.tabId) && str(item.leafId) &&
+      `${item.tabId}:${item.leafId}` === session.paneKey && str(item.handle))
+    return matches.length === 1 ? matches[0] : undefined
+  }
+
+  async function readPlaces(session: LiveSession): Promise<JsonRow | undefined> {
+    const res = await run(['agent', 'show', '--id', nativeId(session), '--json', ...onHost(session.hostId)], 3000)
+    const data = row(res.result)
+    return res.ok && formatSessionRef(str(data.orcaSessionId)) === nativeId(session) && Array.isArray(data.places)
+      ? data : undefined
+  }
+
   function uniqueChatTitle(session: LiveSession, title: string): boolean {
     return Boolean(catalogComplete && title.trim() && !lastSessions.some((other) =>
       other.id !== session.id && other.kind === 'chat' &&
@@ -609,11 +746,12 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
         await Promise.all(candidates.slice(i, i + 4).map(async ([id, bot]) => {
           const session = sessions.get(id)
           if (!session) return
+          session.botName = bot
           const chats = await botDirectory(session.hostId || 'local', bot)
           const chat = chats.find((chat) => chat.closed !== true &&
             formatSessionRef(str(chat.id) || str(chat.chatId)) === nativeId(session))
           if (!chat) return
-          session.botName = bot
+          session.botHome = typeof chat.home === 'boolean' ? chat.home : undefined
           const title = str(chat.title).trim()
           session.title = title && !/^\(untitled\)$/i.test(title) && !(chat.home === true && title === 'Home') ? title : bot
         }))
@@ -1000,13 +1138,87 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
     },
 
     async getSessionLocation(session) {
-      const res = await run(['agent', 'show', '--id', nativeId(session), '--json', ...onHost(session.hostId)], 3000)
-      const data = row(res.result)
-      if (!res.ok || formatSessionRef(str(data.orcaSessionId)) !== nativeId(session) || !Array.isArray(data.places)) return 'unknown'
-      if (data.places.length === 0 && data.sleeping !== true && data.state !== 'sleeping') return 'closed'
+      const data = await readPlaces(session)
+      if (!data || !Array.isArray(data.places)) return 'unknown'
+      if (data.places.length === 0 && data.sleeping !== true && data.state !== 'sleeping') {
+        return session.botName && session.botHome !== true ? 'unknown' : 'closed'
+      }
       return rows(data.places).some((place) => str(place.paneKey) &&
         str(place.worktreeId) === session.worktreeId &&
         (str(place.hostId) || 'local') === (session.hostId || 'local')) ? 'located' : 'unknown'
+    },
+
+    async readBotTabStates(sessions) {
+      const verified = new Map<string, 'open' | 'closed'>()
+      const workspace = sessions[0]
+      if (!workspace?.botName) return verified
+      const strip = await readTabStrip(workspace, 'scan')
+      if (!strip) return verified
+      const chats = await readBotDirectory(workspace)
+      if (!chats.length || await activeWorkspace(workspace) !== 'same') return verified
+      for (const session of sessions) {
+        if (session.worktreeId !== workspace.worktreeId || session.botName !== workspace.botName) continue
+        const { kind } = matchBotSideTab(strip, session, chats)
+        if (kind !== 'unknown') verified.set(session.id, kind)
+      }
+      return verified
+    },
+
+    async selectBotSideChat(session, current) {
+      if (!current() || !session.botName || session.botHome !== false) return 'unknown'
+      const chats = await readBotDirectory(session)
+      const strip = await readTabStrip(session, 'focus')
+      if (!strip || !current()) return 'unknown'
+      const presence = matchBotSideTab(strip, session, chats)
+      if (presence.kind !== 'open') return presence.kind
+      // A plain AXPress does not activate 1.4.293's sortable. Shift sends a
+      // target-checked pointer click and only activates that existing tab.
+      const after = await clickTab(strip, presence.tab.index, false)
+      if (!after || !current() || await activeWorkspace(session) !== 'same') return 'unknown'
+      const visible = matchBotSideTab(after, session, chats)
+      return visible.kind === 'open' && (visible.tab.selected || Boolean(after.view && after.view !== strip.view))
+        ? 'focused' : 'unknown'
+    },
+
+    async closeSessionTab(session, current) {
+      if (!current() || session.rawState !== 'done' || isActive(session) ||
+          (session.botName && session.botHome !== false)) return 'unknown'
+      const scope = await activeWorkspace(session)
+      if (scope !== 'same') return scope === 'other' ? 'other-workspace' : 'unknown'
+      const places = rows((await readPlaces(session))?.places)
+      const [place] = places
+      if (places.length !== 1 || place.state !== 'done' || place.paneKey !== session.paneKey ||
+          place.worktreeId !== session.worktreeId ||
+          (str(place.hostId) || 'local') !== (session.hostId || 'local')) return 'unknown'
+      if (session.kind === 'terminal') {
+        const terminal = exactTerminal(session, await listTerminals(session))
+        if (!terminal || !current() || await activeWorkspace(session) !== 'same' || !current()) return 'unknown'
+        // The SDK method requires terminal:send. The official CLI closes the
+        // same exact pane by runtime handle without broadening plugin grants.
+        const reply = await run(['terminal', 'close', '--terminal', str(terminal.handle), '--json', ...onHost(session.hostId)])
+        const closed = row(row(reply.result).close)
+        return reply.ok && closed.handle === terminal.handle && closed.tabId === terminal.tabId && closed.ptyKilled === true
+          ? 'closed' : 'unknown'
+      }
+      const chats = session.botName ? await readBotDirectory(session) : []
+      const strip = await readTabStrip(session, 'close')
+      if (!strip || !current()) return 'unknown'
+      const bot = session.botName ? matchBotSideTab(strip, session, chats) : undefined
+      const liveTitle = str(place.title).trim()
+      const git = !session.botName && !strip.tabs.some(({ label }) => BOT_HOME.test(label)) &&
+        liveTitle && !CLIPPED_TITLE.test(liveTitle) && (liveTitle === session.title || liveTitle === session.activityTitle) &&
+        uniqueChatTitle(session, liveTitle)
+        ? findChatElementsInTree(strip.tree, liveTitle, lastSessions.flatMap((s) => [s.title, s.activityTitle || '']))[0]
+        : undefined
+      const target = bot?.kind === 'open' ? bot.tab : strip.tabs.find(({ index }) => index === git?.index)
+      if (!target) return 'unknown'
+      const after = await clickTab(strip, target.index, true)
+      if (!after || await activeWorkspace(session) !== 'same') return 'unknown'
+      const expected = strip.tabs.filter(({ index }) => index !== target.index).map(({ label }) => label)
+      const removedOnlyTarget = (observed: TabStrip) => JSON.stringify(observed.tabs.map(({ label }) => label)) === JSON.stringify(expected)
+      if (removedOnlyTarget(after)) return 'closed'
+      const settled = await readTabStrip(session, 'close')
+      return settled?.windowId === strip.windowId && removedOnlyTarget(settled) ? 'closed' : 'unknown'
     },
 
     async selectNativeChat(session, current, workspaceConfirmed) {
@@ -1029,7 +1241,7 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
     },
 
     async focusBotChat(session, current) {
-      if (!session.botName || !current()) return { ok: false }
+      if (!session.botName || session.botHome !== true || !current()) return { ok: false }
       const res = await run(['bot', 'chats', 'open', `--bot=${session.botName}`, `--chat=${bareSessionId(nativeId(session))}`,
         '--focus', '--json', ...onHost(session.hostId)], 10000)
       const result = row(res.result)
@@ -1041,14 +1253,8 @@ export function createOrcaCliAdapter(run: OrcaJsonRunner = runOrcaJson): OrcaCli
     async focusSession(session, current) {
       if (session.kind !== 'terminal' || !session.worktreeId || !current()) return { ok: false }
       const environment = onHost(session.hostId)
-      const selector = /^(?:folder:|id:|identity:)/.test(session.worktreeId) ? session.worktreeId : `id:${session.worktreeId}`
-      const res = await run(['terminal', 'list', '--worktree', selector, '--json', ...environment])
-      const terminals = rows(row(res.result).terminals)
-      const matches = terminals.filter((item) => item.connected === true && str(item.ptyId) &&
-        item.worktreeId === session.worktreeId && str(item.tabId) && str(item.leafId) &&
-        `${item.tabId}:${item.leafId}` === session.paneKey && str(item.handle))
-      if (!res.ok || !current() || matches.length !== 1) return { ok: false, message: '无法唯一定位已连接的终端' }
-      const [terminal] = matches
+      const terminal = exactTerminal(session, await listTerminals(session))
+      if (!terminal || !current()) return { ok: false, message: '无法唯一定位已连接的终端' }
       const switched = await run(['terminal', 'switch', '--terminal', str(terminal.handle), '--json', ...environment])
       const focus = row(row(switched.result).focus)
       // The 1.4.293 receipt identifies the exact CLI handle selected above, without activeLeafId.

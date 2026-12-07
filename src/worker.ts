@@ -15,11 +15,12 @@ import type {
   WorkspaceScopeSetting
 } from './protocol'
 import { bareSessionId, createOrcaCliAdapter, type OrcaCliAdapter, type SessionCatalog } from './orcaCli'
-import { buildGraph, isArchived, isBlocked, workspaceKey } from './graph'
+import { buildGraph, isActive, isArchived, isBlocked, workspaceKey } from './graph'
 import {
   archiveRetainedCard,
   buildCards,
   buildChildCard,
+  hashText,
   isWorkspaceHidden,
   markCardDone,
   markCardWorking,
@@ -34,6 +35,10 @@ import {
 const STORE_KEY = 'review-store-v1'
 const POLL_INTERVAL_MS = 15_000
 const DEBOUNCE_MS = 400
+
+function canArchiveClosedTab(session: LiveSession): boolean {
+  return session.rawState !== 'working' && !session.queued && !session.activeChildCount
+}
 
 let injectedAdapter: OrcaCliAdapter | null = null
 let activeStop: (() => void) | null = null
@@ -88,7 +93,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return run
   }
 
-  async function readSettings(): Promise<BoardSettingsView & { seedExistingDoneOnFirstRun: boolean }> {
+  async function readSettings(): Promise<BoardSettingsView & { seedExistingDoneOnFirstRun: boolean; closeTabOnComplete: boolean }> {
     try {
       const all = await orca.settings.get()
       const scope: WorkspaceScopeSetting = all.workspaceScope === 'focused' ? 'focused' : 'all'
@@ -98,6 +103,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         showLastReply: all.showLastReply !== false,
         notifyOnReviewReady: all.notifyOnReviewReady === true,
         seedExistingDoneOnFirstRun: all.seedExistingDoneOnFirstRun !== false,
+        closeTabOnComplete: all.closeTabOnComplete !== false,
         hiddenWorkspaces: parseHiddenWorkspaces(all.hiddenWorkspaces)
       }
     } catch {
@@ -107,6 +113,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         showLastReply: true,
         notifyOnReviewReady: false,
         seedExistingDoneOnFirstRun: true,
+        closeTabOnComplete: false,
         hiddenWorkspaces: []
       }
     }
@@ -298,13 +305,23 @@ export default function activate(orca: OrcaWorkerApi): void {
     scan: SessionCatalog
     archived: Map<string, 'closed' | 'released'>
     activityAtStart: number
+    focusAtStart: number
+    tabs: ReadonlyMap<string, 'open' | 'closed'>
   } | null> {
     const activityAtStart = activityRevision
+    const focusAtStart = focusEvent
     try {
       const prior = await loadStore()
       const scan = await cli.scan(Object.values(prior.records).flatMap((record) =>
         record.session ? [{ session: record.session, edge: record.edge, humanReplyAt: record.pendingReplyAt }] : []))
       const listed = new Set(scan.sessions.map((session) => session.id))
+      const currentBot = [...scan.sessions, ...Object.values(prior.records).flatMap((record) =>
+        record.session && !listed.has(record.id) && !record.archivedBy ? [record.session] : [])
+      ].filter((session) => session.botName && session.botHome === false &&
+        session.worktreeId === scan.activeWorktreeId && (session.hostId || 'local') === 'local')
+      const tabs = currentBot.length
+        ? await cli.readBotTabStates(currentBot).catch(() => new Map<string, 'open' | 'closed'>())
+        : new Map<string, 'open' | 'closed'>()
       const archived = new Map<string, 'closed' | 'released'>()
       const missing = Object.values(prior.records).flatMap((record) => {
         const session = record.session
@@ -323,7 +340,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           if (await cli.getSessionLocation(session) === 'closed') archived.set(session.id, 'closed')
         }))
       }
-      return { scan, archived, activityAtStart }
+      return { scan, archived, activityAtStart, focusAtStart, tabs }
     } catch (err) {
       lastError = err instanceof Error ? err.message : '读取 Orca 会话列表失败'
       return null
@@ -341,10 +358,31 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     catalog = result.scan
     lastError = null
-    liveSessions = catalog.sessions
+    liveSessions = catalog.sessions.map((session) => {
+      if (!session.botName || session.botHome !== false || !canArchiveClosedTab(session)) return session
+      const lastActivity = Math.max(observedActivity.get(session.paneKey) ?? 0,
+        observedActivity.get(bareSessionId(session.nativeSessionId ?? session.id)) ?? 0)
+      if (lastActivity > result.activityAtStart) return session
+      const presence = focusEvent === result.focusAtStart ? result.tabs.get(session.id) : undefined
+      const previous = prevStore.records[session.id]
+      const sameClosedTurn = previous?.archivedBy === 'closed' && previous.session?.scope === session.scope &&
+        previous.session?.updatedAt === session.updatedAt && previous.inputRevision === session.inputRevision &&
+        previous.lastReplyHash === hashText(session.lastAssistantMessage)
+      return presence === 'closed' || (presence !== 'open' && sameClosedTurn)
+        ? { ...session, availability: 'closed' } : session
+    })
     if (!workspaceHint && catalog.activeWorktreeId) applyHostContext(null, true)
     const now = Date.now()
     const local = catalog.coverage.get('local')
+    if (focusEvent === result.focusAtStart) {
+      const liveIds = new Set(liveSessions.map((session) => session.id))
+      for (const [id, presence] of result.tabs) {
+        const session = prevStore.records[id]?.session
+        if (session && presence === 'closed' && !liveIds.has(id) && canArchiveClosedTab(session)) {
+          result.archived.set(id, 'closed')
+        }
+      }
+    }
     const settledClosures = new Map([...result.archived].filter(([id]) => {
       const session = prevStore.records[id]?.session
       if (!session) return false
@@ -432,23 +470,56 @@ export default function activate(orca: OrcaWorkerApi): void {
     return readSnapshot()
   })
 
+  const closedNotice = '该对话标签已关闭，已自动确认完成'
+
+  function recordClosedTab(store: PersistedReviewStore, session: LiveSession): PersistedReviewStore {
+    const closed: LiveSession = { ...session, availability: 'closed' }
+    liveSessions = liveSessions.map((item) => item.id === session.id ? closed : item)
+    graph = buildGraph([...graph.nodes.values()].map((item) => item.id === session.id ? closed : item),
+      [...graph.edges.values()], catalog?.edges ?? [])
+    const next = markCardDone(store, closed, Date.now())
+    const record = next.records[session.id]
+    record.archivedBy = 'closed'
+    record.session = { ...closed, prompt: undefined, lastAssistantMessage: '' }
+    return next
+  }
+
   orca.panels.handle('card.complete', async ({ id }): Promise<ActionResult> => {
     if (refreshedAt === 0 && !lastError) await refresh()
     return serial(async () => {
       const store = await loadStore()
       const card = (await buildSnapshot(store)).cards.find((item) => item.id === id)
       if (!card || card.bucket === 'done') return { ok: false, message: '没有可归档的待审记录' }
-      if (card.needsDecision || card.activeChildCount > 0 || (card.bucket === 'working' && !card.unavailable)) {
+      const session = liveSessions.find((s) => s.id === id)
+      if (card.needsDecision || card.activeChildCount > 0 ||
+          (card.bucket === 'working' && !card.unavailable && session?.rawState !== 'working')) {
         return { ok: false, message: '任务仍在进行或等待处理' }
       }
-      const session = liveSessions.find((s) => s.id === id)
       const record = store.records[id]
       if (!session && !record) return { ok: false, message: '找不到该对话' }
       const next = session && !card.unavailable ? markCardDone(store, session, Date.now()) :
         record ? archiveRetainedCard(store, record, Date.now()) : null
       if (!next) return { ok: false, message: '找不到可归档的对话记录' }
       await saveStore(next)
-      return { ok: true, snapshot: await publish(next) }
+      if (!session || card.unavailable || !(await readSettings()).closeTabOnComplete) {
+        return { ok: true, snapshot: await publish(next) }
+      }
+      if (session.botHome === true || isActive(session)) {
+        return { ok: true, message: session.botHome === true ? '已确认完成；保留 Bot 主聊天' : '已确认完成；保留正在运行的标签',
+          snapshot: await publish(next) }
+      }
+      const activity = activityRevision
+      const focus = focusEvent
+      const open = openSequence
+      const stillCurrent = () => !disposed && focusEvent === focus && activityRevision === activity && openSequence === open
+      const status = await cli.closeSessionTab(session, stillCurrent).catch(() => 'unknown')
+      if (status === 'closed') {
+        const archived = recordClosedTab(next, session)
+        await saveStore(archived)
+        return { ok: true, message: '已确认完成并关闭标签', snapshot: await publish(archived) }
+      }
+      return { ok: true, snapshot: await publish(next), message: status === 'other-workspace'
+        ? '已确认完成。该标签位于其他工作区，未自动关闭' : '已确认完成。未能核实并关闭标签' }
     })
   })
 
@@ -502,12 +573,58 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!session) return result('unverified', '暂时无法定位该对话', start)
       if (isArchived(session)) return result('closed', '该对话标签已关闭', start)
       if (!visible) return result('unverified', '暂时无法定位该对话', start)
+      const archiveIfClosed = async (stillCurrent: () => boolean) => serial(async () => {
+        const stored = await loadStore()
+        const latest = graph.nodes.get(id)
+        if (!stillCurrent() || latest !== session || isActive(latest)) return undefined
+        const next = recordClosedTab(stored, latest)
+        await saveStore(next)
+        return publish(next)
+      })
+      if (session.botName && session.botHome !== true) {
+        let context = await readHostFocus()
+        if (!current()) return superseded()
+        if (!workspaceMatches(session, context?.workspaceId)) {
+          const target = await findHostWorkspace(session)
+          if (!current()) return superseded()
+          if (!target || (focusEvent !== initialEvent && workspaceHint !== initialWorkspace)) {
+            return result('unverified', '无法唯一定位 Bot 工作区内的支线标签')
+          }
+          hostWorkspaceIds.set(session.worktreeId, target.id)
+          await orca.host.call('workspace.open', { workspaceId: target.id })
+          context = await readHostFocus()
+        }
+        if (!current()) return superseded()
+        if (!workspaceMatches(session, context?.workspaceId)) return result('unverified', 'Orca 尚未确认目标 Bot 工作区')
+        const event = focusEvent
+        const activity = activityRevision
+        const stillCurrent = () => current() && focusEvent === event && activityRevision === activity
+        const status = await cli.selectBotSideChat(session, stillCurrent)
+        if (!stillCurrent()) return superseded()
+        if (status === 'closed') {
+          const snap = await archiveIfClosed(stillCurrent)
+          return snap ? result('closed', closedNotice, snap) : result('unverified', '暂时无法确认标签是否关闭')
+        }
+        if (status !== 'focused') return result('unverified', '暂时无法核实 Bot 支线标签')
+        await readHostFocus()
+        if (!stillCurrent() || !workspaceMatches(session, workspaceHint)) return superseded()
+        if (exactFocusKnown && focusedId !== id) return result('unverified', 'Orca 未确认 Bot 支线标签获得焦点')
+        focusedId = id
+        navigationFocus = !exactFocusKnown
+        const snap = await readSnapshot()
+        if (!stillCurrent()) return superseded()
+        if (snap.focus?.focusedSessionId !== id) return result('unverified', 'Orca 未确认 Bot 支线标签获得焦点', snap)
+        orca.panels.post('board.changed', snap)
+        return { kind: 'focused', ok: true, requestId, focus: snap.focus, snapshot: snap }
+      }
+      const activity = activityRevision
       const location = await cli.getSessionLocation(session)
       if (!current()) return superseded()
       if (location === 'closed') {
         if (!catalog?.canCheckClosure(session)) return result('unverified', '暂时无法确认标签是否关闭')
-        const snap = await refresh()
-        return current() ? result('closed', '该对话标签已关闭', snap) : superseded()
+        const snap = await archiveIfClosed(() => current() && activityRevision === activity)
+        return current() ? snap ? result('closed', closedNotice, snap) :
+          result('unverified', '暂时无法确认标签是否关闭') : superseded()
       }
       if (location !== 'located') return result('unverified', '暂时无法确认对话位置')
 

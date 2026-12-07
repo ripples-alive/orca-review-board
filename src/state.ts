@@ -304,8 +304,9 @@ export function reconcileSessions(
         ...old, ...metadata, ...promptMeta, ...clearPendingFields(),
         archivedBy: s.availability === 'released' ? 'released' : 'closed',
         bucket: 'done', reviewSinceAt: null, pendingHumanTurn: false,
-        completedAt: old.completedAt ?? options.now, completedTurnAt: old.lastUpdatedAt,
-        completedReplyHash: old.lastReplyHash, completedInputRevision: old.inputRevision
+        lastUpdatedAt: missing ? old.lastUpdatedAt : s.updatedAt, lastReplyHash: replyHash,
+        completedAt: old.completedAt ?? options.now, completedTurnAt: missing ? old.lastUpdatedAt : s.updatedAt,
+        completedReplyHash: replyHash, completedInputRevision: promptMeta.inputRevision
       }
       continue
     }
@@ -358,6 +359,11 @@ export function reconcileSessions(
 
     // Rule B: Actively running OR still waiting on live child workers/subagents/delegated peers -> ALWAYS `working`!
     if (s.rawState === 'working' || s.queued || activeChildren > 0) {
+      if (old?.bucket === 'done' && old.lastRawState === 'working' && old.completedTurnAt === s.updatedAt &&
+          old.completedReplyHash === replyHash && !promptChanged && !s.queued && activeChildren === 0) {
+        nextRecords[s.id] = { ...old, ...metadata, ...promptMeta, lastSeenAt: options.now }
+        continue
+      }
       const waitingOnly = s.rawState !== 'working' && activeChildren > 0
       record = {
         id: s.id,

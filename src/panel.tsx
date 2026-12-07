@@ -176,7 +176,7 @@ async function handleComplete(id: string): Promise<void> {
     const res = await plugin.request('card.complete', { id })
     if (res.snapshot) applySnapshot(res.snapshot)
     if (res.ok) {
-      showNotice(null)
+      showNotice(res.message ? { tone: 'neutral', text: res.message } : null, 4500)
     } else {
       showNotice({ tone: 'danger', text: res.message || '确认完成失败' })
     }
@@ -225,7 +225,7 @@ async function handleOpen(card: ReviewCard | ChildTaskItem): Promise<void> {
       }
     }
     if (res.kind !== 'superseded' && res.message) {
-      showNotice({ tone: res.kind === 'workspace-only' ? 'neutral' : 'warning', text: res.message })
+      showNotice({ tone: res.kind === 'workspace-only' || res.kind === 'closed' ? 'neutral' : 'warning', text: res.message }, 4500)
     }
   } catch (err) {
     if (requestId === String(openSeq)) showNotice({ tone: 'warning', text: `打开对话失败：${String(err)}` })
@@ -673,7 +673,7 @@ export default function Panel() {
             description={
               effectiveWorkspace && data.counts.review > 0
                 ? `其他工作区还有 ${data.counts.review} 条待审查对话。`
-                : '助手回复后会自动停在这里，直到你回复或手动点「确认完成」。'
+                : '助手回复后会留在这里。回复、确认完成或关闭标签后会移出待审列表。'
             }
           >
             {effectiveWorkspace && data.counts.review > 0 ? (

@@ -111,11 +111,11 @@ test('hides Completed module by default and completes a review card on button pr
   assert.equal(panel.find({ text: /日志采集与告警复测/ }), null)
   assert.equal(panel.find({ text: /已完成（/ }), null)
 
-  // Press 确认完成 -> disappears from Review without leaving a stale banner.
+  // Completion removes the card and displays the action receipt.
   await panel.press({ role: 'button', text: /确认完成/ })
   assert.equal(completedCalled, 'c-review')
   assert.equal(panel.find({ text: /首页导航改版/ }), null)
-  assert.equal(panel.find({ text: /已确认完成/ }), null)
+  assert.ok(panel.find({ text: /已确认完成/ }))
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.warnings, [])
   assert.deepEqual(panel.refusals, [])

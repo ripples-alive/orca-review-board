@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "review-board",
   "name": "对话审查看板",
-  "version": "0.2.0",
-  "description": "把助手已回复的对话留在「待我审查」中间态，直到你回复或手动确认完成；支持按工作区筛选、快捷回复与底栏提醒，已完成模块默认隐藏。",
+  "version": "0.2.1",
+  "description": "在「待我审查」中集中查看助手的回复。支持快捷回复、确认完成、关闭标签后自动归档、按工作区筛选和底栏提醒。",
   "license": "MIT",
   "repository": "https://github.com/ripples-alive/orca-review-board",
   "engines": {
@@ -79,6 +79,13 @@
         "description": "默认隐藏已完成对话，只保留「待我审查」和「进行中」；开启后会在面板底部展示可折叠的已完成列表。",
         "type": "boolean",
         "default": false
+      },
+      {
+        "key": "closeTabOnComplete",
+        "title": "确认完成时关闭标签",
+        "description": "确认完成时顺手关闭对应标签，自动保护 Bot 主聊天。",
+        "type": "boolean",
+        "default": true
       },
       {
         "key": "showLastReply",

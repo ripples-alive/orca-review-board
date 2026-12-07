@@ -17,6 +17,7 @@ export interface LiveSession {
   updatedAt: number
   activeChildCount?: number
   botName?: string
+  botHome?: boolean
   activityTitle?: string
   prompt?: string
   stateStartedAt?: number
